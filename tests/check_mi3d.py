@@ -266,6 +266,92 @@ def lazy():
     if not good: fails.append('lazy')
 lazy()
 
+
+# -- escribir (mi3d.dll): un texto malo NO puede dejar ilegible un .mi3d que era valido
+# (auditoria 2026-11-07: append/remove/compact reescriben la cabecera en su sitio); y las
+# notas (SPEC 14.7), que solo probaba MATLAB
+def writing():
+    import ctypes as C
+    M = i3d_ctypes._mlib()
+    S, P = C.c_char_p, C.POINTER(C.c_char_p)
+    M.mi3d_write_files.argtypes = [S, C.c_int, P, P, C.c_int64, S, C.c_int]
+    M.mi3d_append.argtypes = [S, C.c_int, P, P, C.c_int64, S, C.c_int, C.POINTER(C.c_int)]
+    M.mi3d_remove.argtypes = [S, C.c_int, C.POINTER(C.c_int), S]
+    M.mi3d_compact.argtypes = [S, C.c_int, C.c_int64, S]
+    M.mi3d_new.restype = C.c_void_p
+    M.mi3d_free.argtypes = [C.c_void_p]
+    M.mi3d_add_stack.argtypes = [C.c_void_p, S]
+    M.mi3d_set_data.argtypes = [C.c_void_p, C.c_void_p, S, C.c_int, C.POINTER(C.c_int64)]
+    M.mi3d_set_note.argtypes = [C.c_void_p, C.c_int, S]
+    M.mi3d_write.argtypes = [C.c_void_p, S]
+    M.mi3d_wlast_error_id.restype = S;  M.mi3d_wlast_error_id.argtypes = [C.c_void_p]
+    arr = lambda L: (S * len(L))(*L)
+    src = [os.path.join(SRC, f).encode() for f in FILES[:2]]
+    p = os.path.join(TMP, 'w.mi3d');  pb = p.encode()
+
+    def check(name, cond, extra=''):
+        print(('  ok   ' if cond else '  FAIL ') + name + ('' if cond else '  ' + str(extra)))
+        if not cond: fails.append(name)
+
+    def readable():
+        try:
+            m = i3d_ctypes.MI3DFile(p); n = m.count(); h = m.header(); m.close()
+            read_mi3d(p); return n, h
+        except Exception as e: return None, str(e)
+
+    def refused(name, rc, ident):
+        got = M.mi3d_last_error_id(None).decode()
+        return rc != 0 and got == ident, 'rc %d, %s' % (rc, got)
+
+    rc = M.mi3d_write_files(pb, 2, arr(src), None, 0, b'first\nline', 0)
+    n, h = readable()
+    check('write_files: a comment with LF is one line', rc == 0 and n == 2 and h.startswith('MI3D  # first line\n'), (rc, h[:40] if h else n))
+
+    first = C.c_int(0)
+    rc = M.mi3d_append(pb, 1, arr(src[:1]), None, 0, b'hello\nboom', 0, C.byref(first))
+    n, h = readable()
+    check('append: a comment with LF, still readable', rc == 0 and n == 3 and h.startswith('MI3D  # hello boom\n'), (rc, n))
+
+    before = open(p, 'rb').read()
+    rc = M.mi3d_append(pb, 1, arr(src[:1]), arr([b'ca\xf1a']), 0, None, 0, C.byref(first))
+    ok_, why = refused('append latin-1 tag', rc, 'badInput')
+    check('append: a Latin-1 tag is badInput, file untouched', ok_ and open(p, 'rb').read() == before and readable()[0] == 3, why)
+
+    rc = M.mi3d_remove(pb, 1, (C.c_int * 1)(2), b'\r\x01gone')
+    n, h = readable()
+    check('remove: control characters in the comment, still readable', rc == 0 and n == 3 and h.startswith('MI3D  #   gone\n'), (rc, n))
+
+    before = open(p, 'rb').read()
+    rc = M.mi3d_compact(pb, 1, 0, b'caf\xe9')
+    ok_, why = refused('compact latin-1 comment', rc, 'badInput')
+    check('compact: a Latin-1 comment is badInput, file untouched', ok_ and open(p, 'rb').read() == before, why)
+
+    # notas: escritas desde memoria, conservadas por remove, renumeradas por compact
+    q = os.path.join(TMP, 'notes.mi3d');  qb = q.encode()
+    d = np.arange(24, dtype=np.uint8);  dims = (C.c_int64 * 4)(2, 3, 4, 1)
+    m = M.mi3d_new()
+    for k in range(3):
+        M.mi3d_add_stack(m, b'tag%d' % (k + 1));  M.mi3d_set_data(m, d.ctypes.data, b'uint8', 4, dims)
+    rcs = [M.mi3d_set_note(m, 0, b'my notes'), M.mi3d_set_note(m, 1, b' 5  SA cine  10:00:01\n 6  ~        10:02:03'),
+           M.mi3d_set_note(m, 3, b'third')]
+    bad_n = M.mi3d_set_note(m, 4, b'x');      id_n = M.mi3d_wlast_error_id(m).decode()
+    rc = M.mi3d_write(m, qb);  M.mi3d_free(m)
+    hq = i3d_ctypes.MI3DFile(q).header()
+    want = ['# -- my notes', '#  i3d(1)   5  SA cine  10:00:01', '#           6  ~        10:02:03', '#  i3d(3)  third']
+    check('notes: written under the i3d(n) lines', rcs == [0, 0, 0] and rc == 0 and all(w in hq.split('\n') for w in want), hq[:300])
+    check('notes: mi3d_set_note of a member not begun is badInput', bad_n != 0 and id_n == 'badInput', (bad_n, id_n))
+    M.mi3d_remove(qb, 1, (C.c_int * 1)(1), None)
+    h2 = i3d_ctypes.MI3DFile(q).header().split('\n')
+    check('notes: remove keeps the others', '#  i3d(3)  third' in h2 and not any('SA cine' in l for l in h2), h2[:12])
+    M.mi3d_compact(qb, 1, 0, None)
+    h3 = i3d_ctypes.MI3DFile(q).header().split('\n')
+    check('notes: compact renumbers them with the member', '#  i3d(2)  third' in h3 and '# -- my notes' in h3, h3[:12])
+    m = M.mi3d_new();  M.mi3d_add_stack(m, b'x');  M.mi3d_set_data(m, d.ctypes.data, b'uint8', 4, dims)
+    M.mi3d_set_note(m, 1, b'caf\xe9')
+    r = os.path.join(TMP, 'latin.mi3d');  rc = M.mi3d_write(m, r.encode());  idw = M.mi3d_wlast_error_id(m).decode();  M.mi3d_free(m)
+    check('notes: a Latin-1 note is badInput, no file', rc != 0 and idw == 'badInput' and not os.path.exists(r), (rc, idw))
+writing()
+
 shutil.rmtree(TMP, ignore_errors=True)
 print('%d failed' % len(fails))
 sys.exit(1 if fails else 0)

@@ -64,6 +64,15 @@ struct Entry {                          // una entrada de la cabecera, cruda
   int line = 0;
 };
 
+// los bytes de donde se lee, al azar: un fichero en disco (sin Source: la ruta), un .i3d en
+// memoria, o lo que de un cliente (el IStream de una miniatura del Explorador). read da
+// cuantos leyo (menos solo al final). Se llama desde un solo hilo por File
+struct Source {
+  virtual ~Source() = default;
+  virtual int64_t size() const = 0;
+  virtual int64_t read( int64_t off , void *p , int64_t n ) const = 0;
+};
+
 // un info.* ya interpretado (SPEC 7), en el orden del fichero, visible u oculto
 struct Info {
   std::string name;                     // la clave sin 'info.': "planes.Filename"
@@ -86,6 +95,9 @@ public:
   // un .i3d EN MEMORIA (los bytes de Writer::encode, p.ej.): name solo para los
   // mensajes, y las rutas relativas se resuelven desde su carpeta
   File( std::shared_ptr<const std::vector<uint8_t>> bytes , const std::string &name , const std::map<std::string,std::string> &overrides = {} );
+  // un .i3d (o la ventana [base, base+size) de uno) leido de un Source; name, para los
+  // mensajes y las rutas relativas
+  File( std::shared_ptr<const Source> src , const std::string &name , const std::map<std::string,std::string> &overrides , int64_t base = 0 , int64_t size = -1 );
 
   // la ruta de un descriptor, con las $VARIABLES$ sustituidas y resuelta
   // respecto al directorio del .i3d
@@ -137,7 +149,7 @@ public:
 private:
   std::string path_ , header_;
   int64_t base_ = 0 , size_ = 0;                // la ventana del fichero: [base_, base_+size_)
-  std::shared_ptr<const std::vector<uint8_t>> mem_;   // en memoria: sus bytes (path_ es solo un nombre)
+  std::shared_ptr<const Source> src_;           // de un Source (en memoria...): path_ es solo un nombre
   bool hidden_ = false;
   std::map<std::string,std::string> vars_;      // "$NOMBRE$" -> valor (fichero + overrides)
   std::vector<uint8_t> read_dicom_( const Descriptor &d , size_t expected ) const;
@@ -177,6 +189,8 @@ struct Member {
 class Container {
 public:
   explicit Container( const std::string &path );
+  // de un Source (un IStream...): name, para los mensajes
+  Container( std::shared_ptr<const Source> src , const std::string &name );
   int  count() const { return N_; }
   bool present( int n ) const;          // badIndex fuera de 1..N
   const Member &member( int n ) const;  // badIndex, o missingMember en un hueco
@@ -192,6 +206,7 @@ public:
 
 private:
   std::string path_ , header_;
+  std::shared_ptr<const Source> src_;
   int64_t b0_ = 0 , size_ = 0;
   int N_ = 0;
   std::map<int,Member> members_;
@@ -312,6 +327,7 @@ namespace detail {
   void write_atomic( const std::string &path , const std::vector<Chunk> &chunks );
   std::vector<uint8_t> hide_block( const std::string &text );     // un bloque <hidden> (SPEC 1.2)
   std::string now_text();                                         // "2026-10-25 10:00:00"
+  bool utf8_valid( const std::string &t );                        // UTF-8 valido, como lo exige el lector (SPEC 1)
   // la ruta UTF-8 para abrir, renombrar o borrar; en Windows, una larga (>= 200)
   // va con \\?\ y absoluta, que MAX_PATH (260) no la corte
   std::filesystem::path fs_path( const std::string &utf8 );

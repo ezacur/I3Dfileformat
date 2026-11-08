@@ -176,6 +176,11 @@ static std::string text_( const std::vector<M> &L , int N , const std::string &c
   if( ha >= 0 ){ lines.push_back( "" );  lines.push_back( "header = <hidden @" + i2s( ha ) + ":" + i2s( hb ) + ">  # the rest of the header" ); }
   if( !V.empty() ){ lines.push_back( "" );  lines.push_back( "# -- common to every stack" );  lines.insert( lines.end() , V.begin() , V.end() ); }
   std::string c;  for( const auto &l : lines ) c += l + "\n";
+  // lo que el lector exige (SPEC 1), ANTES de escribir nada: un comment, una etiqueta
+  // o una nota que no sea UTF-8 dejaria ilegible un .mi3d que era valido (append y
+  // remove reescriben la cabecera en su sitio)
+  if( !detail::utf8_valid( c ) )
+    throw Error( "badInput" , "the comment, a tag or a note is not valid UTF-8: nothing written" );
   if( R < 0 ) R = (int64_t)c.size() + 6;
   const int64_t pad = R - (int64_t)c.size() - 6;               // '#' pad LF '---' LF
   if( pad < 0 ) return "";
@@ -340,7 +345,10 @@ static std::vector<M> load_( const std::string &f , int &N , std::unique_ptr<Con
 }
 
 static std::string comment_( const std::string &c , const char *who , size_t k ){
-  return c.empty() ? std::string( who ) + " " + detail::now_text() + ", " + i2s( (int64_t)k ) + " stacks" : c;
+  if( c.empty() ) return std::string( who ) + " " + detail::now_text() + ", " + i2s( (int64_t)k ) + " stacks";
+  std::string s = c;                                          // en UNA linea: un LF partiria la cabecera
+  for( char &ch : s ) if( (unsigned char)ch < 32 || ch == 127 ) ch = ' ';
+  return s;
 }
 
 // en el sitio, sin mover lo que hay (SPEC 14.4). En este orden, para que el

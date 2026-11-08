@@ -589,6 +589,8 @@ def _read(raw, path, variables):
         s = d['shape']
         if d['type'] != 'uint8' or not (2 <= len(s) <= 4) or (len(s) >= 3 and s[2] not in (1, 3)):
             raise I3DError('badDescriptor: the thumbnail is uint8 {rows cols}, {rows cols 1 frames} or {rows cols 3 frames}, not ' + val)
+        if int(np.prod([int(x) for x in s], dtype=object)) > 2 ** 31:          # SPEC 7: a preview, at most 2^31 bytes
+            raise I3DError('badDescriptor: the thumbnail ' + val + ' is larger than 2^31 bytes')
         if d['encoding'] == 'png':
             I['thumbnail'] = _png_thumb(raw, b0, d, name)
             continue

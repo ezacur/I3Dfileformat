@@ -22,6 +22,8 @@ function R = read_I3D( fname , varargin )
 %
 % Un info.* que no se puede leer (cita una variable que no existe, o un $ suelto
 % de un fichero antiguo) es un aviso, y no se devuelve.
+% Una clave que MATLAB no puede anidar (info.1x, o info.a junto a info.a.b) se da
+% plana, con un nombre valido (INFO.x1x, INFO.a_b), y un aviso read_I3D:infoKey.
 %
 % See also write_I3D, read_MI3D.
 
@@ -103,7 +105,13 @@ function R = read_I3D( fname , varargin )
       v = reshape( v , nK , nT );
     end
     p = strsplit( key , '.' );
-    R.INFO = setfield( R.INFO , p{:} , v );
+    if nestable_( R.INFO , p )
+      R.INFO = setfield( R.INFO , p{:} , v );
+    else                                    % la DLL la admite y MATLAB no la anida: plana
+      f = matlab.lang.makeUniqueStrings( matlab.lang.makeValidName( strjoin( p , '_' ) ) , fieldnames( R.INFO ) );
+      R.INFO.( f ) = v;
+      warning( 'read_I3D:infoKey' , 'info.%s is not a MATLAB field path (or clashes with another key): given as INFO.%s' , key , f );
+    end
   end
 
   % el plano de cada fila de series.* y planes.*, como lo pone write_I3D
@@ -112,6 +120,22 @@ function R = read_I3D( fname , varargin )
   if isfield( R.INFO , 'planes' ) && isstruct( R.INFO.planes ), R.INFO.planes.planeIdx = planeIdx; end
 
   clearvars('CLEAN');
+end
+
+
+function ok = nestable_( S , p )
+%NESTABLE_  true si S.(p{1}).(p{2})... se puede crear SIN pisar nada: cada parte un
+% nombre de campo valido, cada nivel que ya existe un struct escalar, y el ultimo
+% campo nuevo (si ya existiera, setfield lo sobrescribiria en silencio: info.a.b y
+% despues info.a)
+  ok = true;
+  for i = 1:numel( p )
+    if ~isvarname( p{i} ), ok = false; return; end
+    if ~isfield( S , p{i} ), return; end            % una rama nueva desde aqui
+    if i == numel( p ), ok = false; return; end      % ya esta: se pisaria
+    S = S.( p{i} );
+    if ~isstruct( S ) || ~isscalar( S ), ok = false; return; end
+  end
 end
 
 

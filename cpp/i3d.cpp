@@ -397,32 +397,83 @@ static void check_utf8( const std::string &t , const std::string &what , int sig
   }
 }
 
-// un istream sobre bytes en memoria (un .i3d de Writer::encode): lo que el
-// lector hace con un ifstream (read, gcount, getline, seekg, tellg)
+// lo mismo para un escritor: true si el lector lo aceptaria (mi3d.cpp, antes de
+// escribir una cabecera, que un texto malo no deje el fichero ilegible)
+bool detail::utf8_valid( const std::string &t ){
+  try { check_utf8( t , "" , 1 ); return true; }
+  catch( const Error & ){ return false; }
+}
+
+// un istream sobre un Source (bytes en memoria, un IStream...): lo que el lector hace
+// con un ifstream (read, gcount, getline, seekg, tellg). Con un bufer de 64 kB; las
+// lecturas grandes (un bloque de data) van directas al Source
 namespace {
-struct MemBuf : std::streambuf {
-  explicit MemBuf( const std::vector<uint8_t> &v ){ char *p = (char*)v.data();  setg( p , p , p + v.size() ); }
+struct VecSource : Source {
+  std::shared_ptr<const std::vector<uint8_t>> v;
+  explicit VecSource( std::shared_ptr<const std::vector<uint8_t>> b ) : v( std::move( b ) ){}
+  int64_t size() const override { return (int64_t)v->size(); }
+  int64_t read( int64_t off , void *p , int64_t n ) const override {
+    if( off < 0 || off >= size() || n <= 0 ) return 0;
+    n = std::min( n , size() - off );
+    std::memcpy( p , v->data() + off , (size_t)n );
+    return n;
+  }
+};
+struct SrcBuf : std::streambuf {
+  const Source &s;  int64_t n , at = 0;  std::vector<char> buf;     // at: la posicion de buf[0]
+  explicit SrcBuf( const Source &src ) : s( src ) , n( src.size() ) , buf( 1 << 16 ){ setg( buf.data() , buf.data() , buf.data() ); }
+  int64_t pos() const { return at + ( gptr() - eback() ); }
+  int_type underflow() override {
+    if( gptr() < egptr() ) return traits_type::to_int_type( *gptr() );
+    const int64_t p = at + ( egptr() - eback() );
+    if( p >= n ) return traits_type::eof();
+    const int64_t k = s.read( p , buf.data() , std::min<int64_t>( (int64_t)buf.size() , n - p ) );
+    if( k <= 0 ) return traits_type::eof();
+    at = p;  setg( buf.data() , buf.data() , buf.data() + k );
+    return traits_type::to_int_type( *gptr() );
+  }
+  std::streamsize xsgetn( char *out , std::streamsize count ) override {
+    std::streamsize got = 0;
+    while( got < count ){
+      if( gptr() < egptr() ){
+        const std::streamsize k = std::min<std::streamsize>( egptr() - gptr() , count - got );
+        std::memcpy( out + got , gptr() , (size_t)k );  gbump( (int)k );  got += k;  continue;
+      }
+      if( count - got >= (std::streamsize)buf.size() ){        // grande: directo
+        const int64_t p = at + ( egptr() - eback() ) , want = count - got;
+        const int64_t k = s.read( p , out + got , want );
+        if( k <= 0 ) break;
+        got += k;  at = p + k;  setg( buf.data() , buf.data() , buf.data() );
+        if( k < want ) break;
+        continue;
+      }
+      if( traits_type::eq_int_type( underflow() , traits_type::eof() ) ) break;
+    }
+    return got;
+  }
   pos_type seekoff( off_type o , std::ios_base::seekdir d , std::ios_base::openmode ) override {
-    char *p = d == std::ios_base::beg ? eback() : d == std::ios_base::cur ? gptr() : egptr();
-    if( o < eback() - p || o > egptr() - p ) return pos_type( off_type( -1 ) );
-    setg( eback() , p + o , egptr() );
-    return pos_type( gptr() - eback() );
+    const int64_t from = d == std::ios_base::beg ? 0 : d == std::ios_base::cur ? pos() : n;
+    const int64_t q = from + (int64_t)o;
+    if( q < 0 || q > n ) return pos_type( off_type( -1 ) );
+    if( q >= at && q <= at + ( egptr() - eback() ) ) setg( eback() , eback() + ( q - at ) , egptr() );
+    else { at = q;  setg( buf.data() , buf.data() , buf.data() ); }
+    return pos_type( off_type( q ) );
   }
   pos_type seekpos( pos_type q , std::ios_base::openmode m ) override { return seekoff( off_type( q ) , std::ios_base::beg , m ); }
 };
-struct MemStream : std::istream {
-  MemBuf b;
-  explicit MemStream( const std::vector<uint8_t> &v ) : std::istream( nullptr ) , b( v ){ rdbuf( &b ); }
+struct SrcStream : std::istream {
+  SrcBuf b;
+  explicit SrcStream( const Source &s ) : std::istream( nullptr ) , b( s ){ rdbuf( &b ); }
 };
 }
 
 // Un fichero se lee por una VENTANA [base, base+size): el fichero entero (base 0,
 // size -1: hasta el final) o un miembro de un .mi3d (SPEC 14). Todo lo que se
-// compara con "el tamano del fichero" se compara con size. Deja f en base. mem:
-// los bytes, si el fichero esta en memoria (path es entonces solo su nombre)
-static std::unique_ptr<std::istream> open_window( const std::string &path , const std::vector<uint8_t> *mem , int64_t base , int64_t &size ){
+// compara con "el tamano del fichero" se compara con size. Deja f en base. src:
+// de donde, si no es el fichero de disco (path es entonces solo su nombre)
+static std::unique_ptr<std::istream> open_window( const std::string &path , const Source *src , int64_t base , int64_t &size ){
   std::unique_ptr<std::istream> f;
-  if( mem ) f.reset( new MemStream( *mem ) );
+  if( src ) f.reset( new SrcStream( *src ) );
   else {
     f.reset( new std::ifstream( native_( path ) , std::ios::binary ) );
     if( !*f ) throw Error( "cannotOpen" , "cannot open '" + path + "'" );
@@ -452,11 +503,11 @@ static std::string read_text_header( std::istream &f , int64_t size , const std:
 
 // Los bytes [off, off+len) de la ventana, comprobados contra ella ANTES de
 // reservar. len LEN_EOF: hasta el final de la ventana
-static std::vector<uint8_t> read_window( const std::string &path , const std::vector<uint8_t> *mem , int64_t base , int64_t size , int64_t off , int64_t len , const std::string &what ){
+static std::vector<uint8_t> read_window( const std::string &path , const Source *src , int64_t base , int64_t size , int64_t off , int64_t len , const std::string &what ){
   if( len == Descriptor::LEN_EOF ) len = size - off;
   if( off < 0 || off > size || len < 0 || len > size - off ) throw Error( "truncated" , "the file ends inside " + what );
   int64_t s = -1;
-  auto fp = open_window( path , mem , base , s );  std::istream &f = *fp;
+  auto fp = open_window( path , src , base , s );  std::istream &f = *fp;
   std::vector<uint8_t> buf( (size_t)len );
   f.seekg( base + off );
   f.read( (char*)buf.data() , (std::streamsize)len );
@@ -474,14 +525,22 @@ File::File( const std::string &path , const std::map<std::string,std::string> &o
 }
 
 File::File( std::shared_ptr<const std::vector<uint8_t>> bytes , const std::string &name , const std::map<std::string,std::string> &overrides )
-  : path_( name ) , base_( 0 ) , size_( -1 ) , mem_( std::move( bytes ) ){
-  if( !mem_ ) throw Error( "badInput" , "no bytes" );
+  : path_( name ) , base_( 0 ) , size_( -1 ){
+  if( !bytes ) throw Error( "badInput" , "no bytes" );
+  src_ = std::make_shared<VecSource>( std::move( bytes ) );
+  open_( overrides );
+}
+
+File::File( std::shared_ptr<const Source> src , const std::string &name , const std::map<std::string,std::string> &overrides , int64_t base , int64_t size )
+  : path_( name ) , base_( base ) , size_( size ) , src_( std::move( src ) ){
+  if( !src_ ) throw Error( "badInput" , "no source" );
+  if( base < 0 ) throw Error( "badInput" , "a window base >= 0" );
   open_( overrides );
 }
 
 void File::open_( const std::map<std::string,std::string> &overrides ){
   const std::string &path = path_;
-  auto fp = open_window( path , mem_.get() , base_ , size_ );  std::istream &f = *fp;
+  auto fp = open_window( path , src_.get() , base_ , size_ );  std::istream &f = *fp;
 
   char magic[4] = { 0 , 0 , 0 , 0 };
   f.read( magic , 4 );
@@ -674,7 +733,7 @@ static std::vector<Entry> parse_lines( const std::string &text , const char *mag
 // que se vuelca (i3d_header, i3dinfo --header, showI3Dfile) sigue sin mostrarla.
 // La ventana del fichero (base, size) y su binario (b0): la de un .i3d, la de un
 // miembro o la de un .mi3d (SPEC 14.3)
-static void expand_hidden( std::vector<Entry> &E , const std::string &path , const std::vector<uint8_t> *mem , int64_t base , int64_t size , int64_t b0 ){
+static void expand_hidden( std::vector<Entry> &E , const std::string &path , const Source *src , int64_t base , int64_t size , int64_t b0 ){
   size_t at = E.size();
   for( size_t q = 0 ; q < E.size() ; q++ ) if( E[q].key == "header" ){
     if( at != E.size() ) throw Error( "badHeader" , where( E[q].line ) + "repeated key 'header'" );
@@ -692,7 +751,7 @@ static void expand_hidden( std::vector<Entry> &E , const std::string &path , con
   if( d.offset > size - b0 || L < 0 || L > size - b0 - d.offset )
     throw Error( "truncated" , where( h.line ) + "the file ends inside the <hidden> part of the header" );
   if( L == 0 || (uint64_t)L > MAXH ) throw Error( "badHeader" , where( h.line ) + "implausible length of the <hidden> part of the header" );
-  std::vector<uint8_t> buf = read_window( path , mem , base , size , b0 + d.offset , L , "the <hidden> part of the header" );
+  std::vector<uint8_t> buf = read_window( path , src , base , size , b0 + d.offset , L , "the <hidden> part of the header" );
   uint32_t c = 0;
   const std::string text = unhide_inflate( std::move( buf ) , OBF_HIDDEN , where( h.line ) + "the <hidden> part of the header" , &c );
   check_utf8( text , "the <hidden> part of the header" , -1 );
@@ -706,7 +765,7 @@ static void expand_hidden( std::vector<Entry> &E , const std::string &path , con
 
 void File::parse_header_(){
   entries_ = parse_lines( header_ , "I3D" , +1 );
-  expand_hidden( entries_ , path_ , mem_.get() , base_ , size_ , b0_ );
+  expand_hidden( entries_ , path_ , src_.get() , base_ , size_ , b0_ );
 
   // claves sin ( ) aparecen una vez
   for( size_t a = 0 ; a < entries_.size() ; a++ ){
@@ -973,7 +1032,7 @@ std::vector<uint8_t> File::decode_( const Descriptor &d , size_t expected ) cons
   };
   if( d.encoding == "raw" || d.encoding == "zlib" || d.encoding == "jpegls" || d.encoding == "png" ){
     int64_t fsize = size_;                                 // la ventana: el fichero o el miembro
-    auto fp = open_window( path_ , mem_.get() , base_ , fsize );  std::istream &f = *fp;
+    auto fp = open_window( path_ , src_.get() , base_ , fsize );  std::istream &f = *fp;
     int64_t L = d.length;
     if( L == Descriptor::LEN_EOF ){                        // hasta el final del fichero
       L = fsize - ( b0_ + d.offset );
@@ -1009,7 +1068,15 @@ std::vector<uint8_t> File::decode_( const Descriptor &d , size_t expected ) cons
       bool shape_ok = d.type == Type::uint8 && s.size() >= 2 && ( s.size() == 2 || s[2] == 1 || s[2] == 3 );
       for( size_t q = 4 ; q < s.size() ; q++ ) shape_ok = shape_ok && s[q] == 1;
       if( !shape_ok ) throw Error( "badDescriptor" , "<png> holds uint8 {rows cols}, {rows cols 1 frames} or {rows cols 3 frames}, not " + d.text );
-      const int64_t r = s[0] , c = s[1] , nch = s.size() >= 3 ? s[2] : 1 , nf = s.size() >= 4 ? s[3] : 1 , W = c * nf;
+      const int64_t r = s[0] , c = s[1] , nch = s.size() >= 3 ? s[2] : 1 , nf = s.size() >= 4 ? s[3] : 1;
+      // alto y ancho de la imagen, en 32 bits (los de PNG) y sin desbordar c*nf: con
+      // r = 0 el producto total es 0 y no protege de nada
+      if( r < 0 || c < 0 || nf < 0 || r > 0xFFFFFFFFLL || ( nf != 0 && c > 0xFFFFFFFFLL / nf ) )
+        throw Error( "badDescriptor" , "<png> {shape} does not fit a PNG (rows and cols*frames up to 2^32-1): " + d.text );
+      const int64_t W = c * nf;
+      const uint64_t rw = (uint64_t)r * (uint64_t)W;           // < 2^64: los dos < 2^32
+      if( rw > UINT64_MAX / (uint64_t)nch || rw * (uint64_t)nch != (uint64_t)expected )
+        throw Error( "badDescriptor" , "<png> {shape} does not match the bytes expected: " + d.text );
       const LodePNGColorType ct = nch == 3 ? LCT_RGB : LCT_GREY;
       const char *ctn = nch == 3 ? "8-bit RGB" : "8-bit grey";
       // la cabecera IHDR primero: su tamano y su tipo, ANTES de que lodepng
@@ -1270,20 +1337,31 @@ std::vector<uint8_t> File::read_dicom_( const Descriptor &d , size_t expected ) 
 Descriptor File::thumbnail_descriptor() const {
   const Entry *e = find( "thumbnail" );
   if( !e ) throw Error( "noThumbnail" , "the file has no thumbnail" );
-  return parse_descriptor( e->value , e->line );
-}
-
-std::vector<uint8_t> File::read_thumbnail() const {
+  Descriptor d = parse_descriptor( e->value , e->line );
   // SPEC 7: el thumbnail no tiene rejilla de la que sacar su forma: la lleva en
-  // {shape}. uint8 gris {r c} o {r c 1 f}, en raw, zlib o png
-  Descriptor d = thumbnail_descriptor();
-  if( d.encoding != "raw" && d.encoding != "zlib" && d.encoding != "png" )
-    throw Error( "unsupportedEncoding" , "thumbnail: <" + d.encoding + "> is not decoded for the thumbnail by this reader" );
+  // {shape}. uint8 gris {r c} o {r c 1 f}, o RGB {r c 3 f}. Se comprueba AQUI, que
+  // i3d_thumbnail_shape no de una forma que un envoltorio no podria reservar
   const auto &s = d.shape;
   bool ok = d.type == Type::uint8 && s.size() >= 2 && s.size() <= 4 && ( s.size() < 3 || s[2] == 1 || s[2] == 3 );
   for( auto x : s ) ok = ok && x >= 0;
   if( !ok ) throw Error( "badDescriptor" , "the thumbnail is uint8 {rows cols}, {rows cols 1 frames} or RGB {rows cols 3 frames}, not " + d.text );
-  size_t n = 1;  for( auto x : s ) n *= (size_t)x;
+  // el tamano, SIN desbordar: {1 274177 1 67280421310721} da 2^64+1 = 1 en size_t,
+  // y un PNG de 1x1 pasaria todas las comprobaciones con un buffer de 1 byte. Un
+  // thumbnail es una vista previa: 2^31 bytes es un tope muy por encima de cualquiera
+  const uint64_t cap = (uint64_t)1 << 31;
+  uint64_t n = 1;
+  for( auto x : s ){
+    if( x != 0 && n > cap / (uint64_t)x ) throw Error( "badDescriptor" , "the thumbnail " + d.text + " is larger than 2^31 bytes" );
+    n *= (uint64_t)x;
+  }
+  return d;
+}
+
+std::vector<uint8_t> File::read_thumbnail() const {
+  Descriptor d = thumbnail_descriptor();                       // tipo, forma y tamano ya comprobados
+  if( d.encoding != "raw" && d.encoding != "zlib" && d.encoding != "png" )
+    throw Error( "unsupportedEncoding" , "thumbnail: <" + d.encoding + "> is not decoded for the thumbnail by this reader" );
+  size_t n = 1;  for( auto x : d.shape ) n *= (size_t)x;     // <= 2^31: sin desbordar
   return read_bytes( d , n );
 }
 
@@ -1424,9 +1502,11 @@ void File::read_first_frame( void *out , size_t nbytes ) const {
 // SPEC 14: 'MI3D', i3d(n) = <i3d @a:b> | <missing>, header = <hidden ...>,
 // info.* (un resumen: no se interpreta) y nada mas que cuente. Cada miembro es
 // un .i3d completo que se lee por su ventana del fichero
-Container::Container( const std::string &path ) : path_( path ){
+Container::Container( const std::string &path ) : Container( nullptr , path ){}
+
+Container::Container( std::shared_ptr<const Source> src , const std::string &path ) : path_( path ) , src_( std::move( src ) ){
   size_ = -1;
-  auto fp = open_window( path , nullptr , 0 , size_ );  std::istream &f = *fp;
+  auto fp = open_window( path , src_.get() , 0 , size_ );  std::istream &f = *fp;
   char magic[4] = { 0 , 0 , 0 , 0 };
   f.read( magic , 4 );
   if( f.gcount() == 4 && !std::memcmp( magic , "I3D" , 3 ) && std::strchr( "b \t\r\n" , magic[3] ) )
@@ -1435,7 +1515,7 @@ Container::Container( const std::string &path ) : path_( path ){
   header_ = read_text_header( f , size_ , path , b0_ );
   check_utf8( header_ , "'" + path + "'" , +1 );
   entries_ = parse_lines( header_ , "MI3D" , +1 );
-  expand_hidden( entries_ , path_ , nullptr , 0 , size_ , b0_ );
+  expand_hidden( entries_ , path_ , src_.get() , 0 , size_ , b0_ );
 
   // claves sin ( ) aparecen una vez (i3d lleva siempre la suya)
   for( size_t a = 0 ; a < entries_.size() ; a++ ){
@@ -1491,7 +1571,7 @@ void Container::window( int n , int64_t &base , int64_t &size ) const {
   const Member &m = member( n );
   base = b0_ + m.desc.offset;  size = m.length;
   // un nivel: un miembro no es otro contenedor
-  auto head = read_window( path_ , nullptr , 0 , size_ , base , std::min<int64_t>( 4 , size ) , "member " + std::to_string( n ) );
+  auto head = read_window( path_ , src_.get() , 0 , size_ , base , std::min<int64_t>( 4 , size ) , "member " + std::to_string( n ) );
   if( head.size() == 4 && !std::memcmp( head.data() , "MI3D" , 4 ) )
     throw Error( "badBlock" , where( m.line ) + "member " + std::to_string( n ) + " is a .mi3d: a container holds .i3d files only (one level)" );
   if( m.desc.has_crc ){
@@ -1499,7 +1579,7 @@ void Container::window( int n , int64_t &base , int64_t &size ) const {
     // el crc de un miembro es de sus bytes tal cual (es lo que el miembro ES).
     // Por tramos: un miembro puede ser de cientos de MB
     int64_t s = -1;
-    auto fp = open_window( path_ , nullptr , 0 , s );  std::istream &f = *fp;
+    auto fp = open_window( path_ , src_.get() , 0 , s );  std::istream &f = *fp;
     f.seekg( base );
     std::vector<char> chunk( 1 << 20 );
     uLong c = crc32( 0L , Z_NULL , 0 );
@@ -1520,6 +1600,7 @@ void Container::window( int n , int64_t &base , int64_t &size ) const {
 File Container::open( int n , const std::map<std::string,std::string> &overrides ) const {
   int64_t base = 0 , size = 0;
   window( n , base , size );
+  if( src_ ) return File( src_ , path_ , overrides , base , size );
   return File( path_ , overrides , base , size );
 }
 

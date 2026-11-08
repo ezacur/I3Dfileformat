@@ -62,6 +62,7 @@ P4, two, fnan = (a.reshape(a.shape[:2] + (a.shape[2] if a.ndim > 2 else 1, 1), o
 # near-lossless: una codestream JPEG-LS con NEAR = 3
 import imagecodecs
 NEAR = imagecodecs.jpegls_encode(np.ascontiguousarray(P.T), level=3)
+PNG1 = imagecodecs.png_encode(np.zeros((1, 1), np.uint8))                     # un PNG gris de 1x1
 crc = zlib.crc32(RAW) & 0xffffffff
 # el crc es del DATO DECODIFICADO (SPEC 4, 2026-10-14): en raw coincide con el de
 # los bytes del fichero; en zlib NO, y es lo que distingue los dos significados
@@ -145,6 +146,12 @@ CASES = [
   ('ok rescale ignored',  text(G1 + ['rescale = "abc"', 'window = 1.0 2.0 3.0', 'data = <raw uint16 @0:23>']) + RAW, ('ok', P4)),
   ('thumbnail raw wrong length', text(G1 + ['data = <raw uint16 @0:23>', 'thumbnail = <raw uint8 {2 1} @0:9>']) + RAW, ('err', 'badBlock', '<raw> has', 'thumbnail')),
   ('thumbnail not uint8',  text(G1 + ['data = <raw uint16 @0:23>', 'thumbnail = <raw uint16 {2 1} @0:3>']) + RAW, ('err', 'badDescriptor', 'uint8', 'thumbnail')),
+  # {shape} cuyo producto desborda 64 bits (2^64+1 -> 1): sin el tope, un PNG de 1x1
+  # pasaba y la copia escribia fuera del buffer (auditoria 2026-11-07)
+  ('thumbnail shape overflows', text(G1 + ['data = <raw uint16 @0:23>', 'thumbnail = <png uint8 {1 274177 1 67280421310721} @24:%d>' % (24 + len(PNG1) - 1)]) + RAW + PNG1,
+                           ('err', 'badDescriptor', 'larger than 2^31', 'thumbnail')),
+  ('thumbnail over 2^31 bytes', text(G1 + ['data = <raw uint16 @0:23>', 'thumbnail = <raw uint8 {65536 32769} @0:1>']) + RAW,
+                           ('err', 'badDescriptor', 'larger than 2^31', 'thumbnail')),
   ('ok aux. is unknown',   text(G1 + ['data = <raw uint16 @0:23>', 'aux.thumbnail = <raw uint8 {2 1} @0:1>']) + RAW, ('ok', P4)),
   # --- la PARTE OCULTA de la cabecera (SPEC 1.2, 2026-10-23): 'header = <hidden @a:b>'
   ('ok <hidden> part',    text(G2v + [hline()]) + RAW + HP,                                       ('ok', P4)),

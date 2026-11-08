@@ -104,7 +104,7 @@ info.StudyDescription = "Cardiac MR"
 **`convert_to_MI3D.exe`** (`dist/`, built with `matlab/build_convert.m`) turns a folder of DICOM files into one `.mi3d` per patient and study:
 
 ```
-convert_to_MI3D.exe <folder> [outdir] [-t1|-t01] [-info] [-threads N]
+convert_to_MI3D.exe <folder> [outdir] [-t1|-t01] [-info] [-threads N] [-droprepeated] [-exclude NAME ...] [-overwrite] [-safe]
 ```
 
 | option | |
@@ -114,8 +114,12 @@ convert_to_MI3D.exe <folder> [outdir] [-t1|-t01] [-info] [-threads N]
 | `-t01` | only the first instant, and a thumbnail of that instant |
 | `-info` | read the whole DICOM header of every file (`dicominfo`; slower) |
 | `-threads N` | reading threads (default 12) |
+| `-droprepeated` | of two files with the same SOPInstanceUID (a copy of the study in another folder), drop the second |
+| `-exclude NAME` | skip every folder with that name, at any depth; repeatable |
+| `-overwrite` | rewrite a study already in `outdir` (by default it is skipped) |
+| `-safe` | run the DICOM readers that can crash MATLAB in a child MATLAB (needs MATLAB installed) |
 
-Files are named `<Person>.<StudyDescription>.mi3d` (`unknownPerson`, `unknownStudy_<date>` when missing). Exit code: 0 all written, 1 some study failed, 2 bad arguments. It needs the **MATLAB Runtime R2022a (9.12)**, free, on machines without MATLAB.
+It works **study by study**: all headers are read once, grouped by `StudyInstanceUID`, and each study is collected and written as soon as it is complete, with one line of progress. A study that fails does not stop the others, and a study already in `outdir` (a `.mi3d` with its `StudyInstanceUID`) is skipped, so a run can be repeated or resumed after an interruption without making copies. Files are named `<Person>.<StudyDescription>.mi3d` (`unknownPerson`, `unknownStudy_<date>` when missing). Exit code: 0 all written, 1 some study failed, 2 an error (arguments, folder). It needs the **MATLAB Runtime R2022a (9.12)**, free, on machines without MATLAB.
 
 **`i3dinfo.exe`** (`cpp/build/`) shows what the library understands of a file:
 
@@ -143,7 +147,7 @@ Rs = read_MI3D( 'estudio.mi3d' );             % a cell, one R per member ([] for
 [ Rs , tags ] = read_MI3D( 'estudio.mi3d' , 'Data' , 'none' );
 
 % a whole folder of DICOM
-files = convert_to_MI3D( 'D:\DICOMS\patient' , 'E:\out' , 'T01' , true );
+[ files , failed , report ] = convert_to_MI3D( 'D:\DICOMS\patient' , 'E:\out' , 't01' , 'DropRepeated' , 'Exclude' , { 'tmp' } );
 ```
 
 After changing the C++, `buildI3Dlibrary` unloads the libraries, rebuilds them and puts the new ones in `matlab/`.
@@ -226,6 +230,52 @@ i3d_free( w );
 ```
 
 A `.mi3d` from memory has the same calls with `mi3d_` and an `mi3d_add_stack( m , tag )` before each member, then `mi3d_write( m , "estudio.mi3d" )`. A member of a container is opened with `mi3d_range` (from `mi3d.dll`) and `i3d_open_window` (from `i3d.dll`). In C++, `cpp/i3d.hpp` and `cpp/mi3d.hpp` give the same as classes.
+
+### 4.5b I3D explorer (Windows)
+
+`csharp/I3DExplorer` is a viewer for `.i3d` and `.mi3d` (inspired by the DICOM explorer of explorer4dicoms), over `I3DFile` / `MI3DFile`. Build it with `dotnet build csharp\I3DExplorer -c Release` and run `I3DExplorer.exe [files or folders...]`, or drag files and folders from Explorer and drop them anywhere on its window (several at once: all their `.i3d` / `.mi3d`, folders with their subfolders).
+
+- **The table** (left): **patient › study › stack** in one table that folds, closed at the patient level when it opens (▸ or a double click opens a row; ← → too). The columns are patient / study / stack, sex, age, date, study description, modality, plane and size (I×J×K×T), stacks, images (slices × instants) and bytes; a patient row adds up its studies. A click on a column sorts by it, at every level (the stacks keep their order in the file unless the column is the plane, the description or the images). It is **compact**: a branch with a single child is one row, with nothing to fold in between: a patient with one study is `Patient  ›  Study.mi3d`, a study with one stack is `Study.mi3d  ›  1: tag`. A click on a stack shows it; on a study, its first stack. It fills in the background as the files are read. The patient is the `Person` at the start of the file name (`convert_to_MI3D` names them `<Person>.<Study>.mi3d`), nothing read from inside; each stack has the colour of its **plane**.
+- **Unused** (under the table, with the same columns): what gets in the way. The middle button, Delete or right-click › *Move to unused* moves a stack, a whole study or a whole patient there, and back. What is there is not drawn in the navigator, but its image, info and thumbnail work. It is not saved.
+- **Planes**: `AX` `COR` `SAG` when the normal is within 1e-3 rad of an axis of the patient, otherwise the nearest cardiac view `sa` `hla` `vla` `lvot`, as `slicePlaneName` of DICOMstack (from the transform; on a corpus of 670 real studies it agrees with the `info.PlaneName` written by DICOMstack in 669 of 670 stacks). Each has its colour in the table, the navigator, the reference lines and the legend.
+- **Image**: the slice k at instant t; wheel or ↑↓ for the slice, ←→ for the time, Space or ▶ to play a cine, the mouse as in DICOM viewers: **left-drag window/level** (← → width, ↑ ↓ level), **middle-drag pan**, **right-drag zoom** (up zooms in, around the point pressed; also Ctrl+wheel), double click to start again.
+- **Window / level**: the bar over the image: W and L (type and Enter), presets (auto 2nd–98th percentile, full range, the `WindowCenter` / `WindowWidth` of the info, CT soft tissue, mediastinum, lung, bone, brain, abdomen), *Invert*, and *Keep* (the window stays when another stack is chosen). Left-drag changes it too.
+- **Navigator**: the BOX of every stack of the file in patient space (LPS, mm), in the colour of its plane; the chosen one thick, with its slice drawn on its plane; the one under the mouse in black; the legend of the planes. A **mannequin** turns with the view (L and R at its hands): a click on a side of it looks from that side (its face: from the front; its head: from above). Drag to turn, wheel to zoom, Shift-drag to move, double click to start again, click a box to choose that stack; *View > Look from* too.
+- **Info**: the geometry (grids, transform, plane), the notes of the `.mi3d`, and the `info.*` in two groups: the **visible** ones (human-readable in the header) and those of the **hidden** part (`<hidden>`, compressed: not readable as text; SPEC 1.2), these in another colour; an I3Db has all of them hidden. A filter (text or regex); names, IDs, birth date and addresses hidden by default (*View > Hide patient identity*).
+- **Hover a stack** (tables or navigator): its thumbnail floats (moving if it is a cine), and the planes of a stack of the same file are drawn on the image as dashed reference lines, in its colour.
+- **Linked cursor**: the mouse over the image is a yellow dot in the navigator; over the slice in the navigator, a cross on the image.
+- `--script FILE` runs commands (`open`, `wait`, `study`, `select`, `slice`, `time`, `hover`, `cursor`, `view`, `look`, `unused`, `wl`, `preset`, `invert`, `filter`, `expand`, `collapse`, `sort`, `shot`, `stats`, `quit`) for tests and screenshots.
+
+### 4.5c Windows Explorer: thumbnails and preview pane
+
+`preview/I3DShell.dll` gives `.i3d` and `.mi3d` files their image in Explorer (*View > Large icons*) and a preview pane (Alt+P).
+
+**Thumbnails**
+- `.i3d`: its thumbnail (the first frame; SPEC 7), or, without one, the middle slice of the first instant (2nd–98th percentile) when it takes at most 64 MB; under it, a strip in the colour of its plane (as in the explorer).
+- `.mi3d`: a mosaic of up to 4 members (of the first 64, those with most images, in their order), each with its strip, and the number of stacks in a corner.
+
+**Preview pane**
+- `.mi3d`: a mosaic of all its members: thumbnail, tag, size and plane (in its colour); the wheel scrolls it, a click opens a member, *◀ stacks* (or Backspace / Esc) goes back.
+- `.i3d` (or a member): the slice, with a slice bar and a time bar (▶ plays a cine). The mouse as in the explorer: left-drag window/level (← → width, ↑ ↓ level), middle-drag pan, right-drag zoom; a double click goes back to the automatic window and the whole image, the wheel changes the slice. Keys: ↑ ↓ slice, ← → time, Space play, I info.
+- *Info*: the geometry and the `info.*` that are **visible** in the header. Those of the **hidden** part appear only after a click on *Show the hidden part*. Names, IDs, birth dates and addresses are never shown: the pane is seen on shared screens.
+- It reads the whole data when it is 64 M voxels or fewer, otherwise only the first instant, and failing that only the thumbnail; always in a thread of its own, so Explorer never waits.
+
+Windows runs the thumbnails in an isolated process (`dllhost.exe`) and the pane in `prevhost.exe` at low integrity (the default; nothing raises it). Both get a stream, not the path: they read through `i3d::Source`, the header and what they show, never the whole file. MEASURED:
+- thumbnails: 670 real `.mi3d` (22 GB) in 21 ms each on average, the slowest 129 ms;
+- pane: the largest real `.mi3d` (986 MB) and the one with most stacks (638) open without a wait;
+- hostile files: some 2,500 (`tests/check_invalid.py` and random mutations, `preview/test/fuzz_thumbs.py`) through the thumbnails, and 437 of them through the pane, without a crash or a hang.
+
+```
+cpp\build.bat                 the reader (and the objects of zlib, CharLS, lodepng)
+preview\build.bat             preview\build\I3DShell.dll, ThumbTest.exe and PreviewTest.exe
+preview\Install.cmd           for this user, no administrator: a copy per version, %LOCALAPPDATA%\I3DShell\I3DShell-<hash>.dll,
+                              registered in HKCU (the old copy may stay loaded: no need to close Explorer)
+preview\Uninstall.cmd         removes it (only what is its own)
+preview\build\ThumbTest.exe preview\build\I3DShell.dll OUTDIR 256 FOLDER       without registering: a PNG of each file
+preview\build\PreviewTest.exe preview\build\I3DShell.dll FILE SCRIPT           without registering: the pane, driven by a script
+```
+
+It compiles the reader inside (`cpp/i3d.cpp` and `cpp/mi3d.cpp`, as `mi3d.dll` does, without DCMTK), so it needs no other DLL. What may come next (columns) is in `preview/DESIGN.md`.
 
 ### 4.6 ParaView
 
@@ -378,9 +428,12 @@ f = c.member(2, variables={'DICOMDIR': 'E:/dicoms'})
 
 ## 6. Building
 
+`matlab/` holds ready-made `i3d.dll` and `mi3d.dll`, so MATLAB works from a fresh clone. Everything else is built from the sources (`cpp/build/` is not in git):
+
 | what | how |
 |---|---|
-| `i3d.dll`, `mi3d.dll`, `i3dinfo.exe` | `cpp\build.bat` (MSVC 2022). zlib, CharLS, lodepng and a subset of DCMTK are bundled in `third_party/` |
+| DCMTK (once) | `cpp\build_dcmtk.bat`: the subset in `third_party/dcmtk-3.7.0`, static, into `cpp\build\dcmtk-install` (CMake; edit its path at the top of the script) |
+| `i3d.dll`, `mi3d.dll`, `i3dinfo.exe` | `cpp\build.bat` (MSVC 2022), into `cpp\build\`; it also copies the DLLs to `matlab\` and regenerates their prototypes. zlib, CharLS and lodepng are bundled in `third_party/` |
 | the DLLs for MATLAB | `buildI3Dlibrary` in MATLAB: unloads, rebuilds, copies the DLLs and regenerates `i3d_proto.m` / `mi3d_proto.m` |
 | `convert_to_MI3D.exe` | `build_convert` in MATLAB (MATLAB Compiler; DICOMstackCollect on the path): `dist\convert_to_MI3D.exe` |
 | C# | `dotnet build csharp\I3D` |

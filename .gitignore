@@ -11,3 +11,8 @@ __pycache__/
 
 # el ejecutable de build_convert (MATLAB Compiler)
 dist/
+
+# lo que compilan build_dcmtk.bat y build.bat: se regenera desde third_party/ y cpp/
+# (las DLL listas para MATLAB, en matlab/, si van en git)
+cpp/build/
+preview/build/
