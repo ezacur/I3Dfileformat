@@ -9,7 +9,13 @@
 #include <windows.h>
 #include <shlwapi.h>
 #include <thumbcache.h>
+// sin las macros min/max (NOMINMAX), las cabeceras de GDI+ de algunos SDK (el 8.1) no compilan:
+// las macros, solo mientras se leen
+#define min(a, b) (((a) < (b)) ? (a) : (b))
+#define max(a, b) (((a) > (b)) ? (a) : (b))
 #include <gdiplus.h>
+#undef min
+#undef max
 #include <cstdio>
 #include <string>
 #include <vector>

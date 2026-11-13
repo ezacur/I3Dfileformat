@@ -11,7 +11,13 @@
 #include <windows.h>
 #include <shlwapi.h>
 #include <shobjidl.h>
+// sin las macros min/max (NOMINMAX), las cabeceras de GDI+ de algunos SDK (el 8.1) no compilan:
+// las macros, solo mientras se leen
+#define min(a, b) (((a) < (b)) ? (a) : (b))
+#define max(a, b) (((a) > (b)) ? (a) : (b))
 #include <gdiplus.h>
+#undef min
+#undef max
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -65,7 +71,10 @@ static void Shot(HWND w, const std::wstring &file)
 int wmain(int argc, wchar_t **argv)
 {
     if (argc < 4) { fwprintf(stderr, L"usage: PreviewTest I3DShell.dll FILE SCRIPT\n"); return 2; }
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    {   // SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2), buscada al ejecutar: el SDK 8.1 no la declara
+        using F = BOOL(WINAPI *)(HANDLE);
+        if (auto f = (F)(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext")) f((HANDLE)-4);
+    }
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     Gdiplus::GdiplusStartupInput gi; ULONG_PTR tok;
     Gdiplus::GdiplusStartup(&tok, &gi, nullptr);

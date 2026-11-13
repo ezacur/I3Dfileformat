@@ -14,6 +14,7 @@
 // rutas relativas de otra carpeta.
 #pragma once
 #include "i3d.hpp"
+#include "i3d_edit.hpp"
 
 namespace i3d {
 namespace mi3d {
@@ -38,6 +39,12 @@ void remove( const std::string &f , const std::vector<int> &ns , const std::stri
 // sin bytes sin referencia, el <hidden> el ultimo y una reserva nueva; renumber
 // cierra los huecos
 void compact( const std::string &f , bool renumber , int64_t reserve , const std::string &comment );
+// cada miembro de src con su cabecera editada segun el perfil (i3d_edit.hpp), a dst
+// (puede ser src), todo o nada: los mismos numeros, huecos, etiquetas y notas (sin
+// ellas con 'notes remove'), y el resumen y su parte <hidden> rehechos. Cada miembro
+// se comprueba como un .i3d. Lo que cambia, con el numero de su miembro
+std::vector<edit::Change> anonymize( const std::string &src , const std::string &dst , const edit::Profile &P , const std::string &comment );
+std::vector<edit::Change> anonymize_preview( const std::string &src , const edit::Profile &P );
 // las etiquetas: los comentarios de las lineas i3d(n), sin el [ dims ] del final
 std::map<int,std::string> tags( const Container &C );
 // las notas (SPEC 14.7): las lineas de cada miembro, y en head el titulo del bloque

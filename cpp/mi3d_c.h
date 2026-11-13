@@ -58,6 +58,7 @@ MI3D_API const char *mi3d_entry_key( mi3d_file *m , int e );   /* "" si e no exi
 MI3D_API const char *mi3d_entry_subs( mi3d_file *m , int e );
 MI3D_API const char *mi3d_entry_value( mi3d_file *m , int e );
 MI3D_API const char *mi3d_header( mi3d_file *m );              /* TAL CUAL, sin desplegar la parte <hidden> */
+MI3D_API const char *mi3d_hidden_text( mi3d_file *m );         /* su parte <hidden> tal cual ("" si no la hay) */
 MI3D_API int64_t     mi3d_binary_start( mi3d_file *m );
 
 
@@ -121,6 +122,13 @@ MI3D_API int mi3d_append( const char *path , int n , const char **files , const 
                           const char *comment , int lazykeep , int *first );
 MI3D_API int mi3d_remove( const char *path , int n , const int *members , const char *comment );
 MI3D_API int mi3d_compact( const char *path , int renumber , int64_t reserve , const char *comment );
+/* cada miembro de src con su cabecera editada segun un PERFIL (como i3d_anonymize; y
+ * "notes remove" quita las notas del contenedor), a dst (puede ser src), todo o
+ * nada: los mismos numeros, huecos y etiquetas, el resumen rehecho. _preview: sin
+ * escribir. mi3d_anonymize_report(): "n<TAB>clave<TAB>de<TAB>a" por linea, n el miembro */
+MI3D_API int         mi3d_anonymize( const char *src , const char *dst , const char *profile , const char *comment );
+MI3D_API int         mi3d_anonymize_preview( const char *src , const char *profile );
+MI3D_API const char *mi3d_anonymize_report( void );
 
 #ifdef __cplusplus
 }

@@ -16,7 +16,12 @@ rem que lo define siempre).
 rem /fp:precise y SIN /fp:fast: el rango de SPEC 3.1 exige k*s y la suma como
 rem dos operaciones; i3d.cpp ademas lo blinda con un volatile.
 setlocal
-call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+rem el MSVC 2022 de esta maquina: vswhere lo encuentra donde se haya instalado
+set VSW="%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+set VSDIR=
+for /f "usebackq delims=" %%i in (`%VSW% -version [17.0^,18.0^) -products * -property installationPath`) do set VSDIR=%%i
+if not exist "%VSDIR%\VC\Auxiliary\Build\vcvarsall.bat" ( echo build.bat: no MSVC 2022 with the C++ tools ^(vswhere^) & exit /b 1 )
+call "%VSDIR%\VC\Auxiliary\Build\vcvarsall.bat" x64 >nul || exit /b 1
 cd /d "%~dp0"
 if not exist build mkdir build
 
@@ -48,14 +53,22 @@ if exist %DI%\lib\dcmdata.lib (
   echo build.bat: no DCMTK in %DI% -- run build_dcmtk.bat first to read ^<dicom^> blocks
 )
 
-cl /nologo /std:c++17 /O2 /DNDEBUG /EHsc /W4 /fp:precise /MD /DI3D_BUILD_DLL /DI3D_HAVE_ZLIB /DI3D_HAVE_CHARLS /DCHARLS_STATIC /DI3D_HAVE_LODEPNG %DDEF% /I%Z% /I%C%\include /I%P% /LD i3d.cpp i3d_write.cpp i3d_c.cpp %ZOBJ% %COBJ% build\lodepng.obj %DLIB% /Fobuild\ /Febuild\i3d.dll || exit /b 1
+cl /nologo /std:c++17 /O2 /DNDEBUG /EHsc /W4 /fp:precise /MD /DI3D_BUILD_DLL /DI3D_HAVE_ZLIB /DI3D_HAVE_CHARLS /DCHARLS_STATIC /DI3D_HAVE_LODEPNG %DDEF% /I%Z% /I%C%\include /I%P% /LD i3d.cpp i3d_write.cpp i3d_edit.cpp i3d_c.cpp %ZOBJ% %COBJ% build\lodepng.obj %DLIB% /Fobuild\ /Febuild\i3d.dll || exit /b 1
 cl /nologo /std:c++17 /O2 /DNDEBUG /EHsc /W4 /MD /DI3D_USE_DLL i3dinfo.cpp build\i3d.lib /Fobuild\ /Febuild\i3dinfo.exe || exit /b 1
 
 rem mi3d.dll: el contenedor .mi3d (SPEC 14). El mismo nucleo, SIN DCMTK: solo
 rem lee las cabeceras de los miembros, nunca sus pixeles. Sus objetos, a otro
 rem directorio: el nucleo se compila con otras opciones
 if not exist build\mi3d mkdir build\mi3d
-cl /nologo /std:c++17 /O2 /DNDEBUG /EHsc /W4 /fp:precise /MD /DMI3D_BUILD_DLL /DI3D_HAVE_ZLIB /DI3D_HAVE_CHARLS /DCHARLS_STATIC /DI3D_HAVE_LODEPNG /I%Z% /I%C%\include /I%P% /LD i3d.cpp i3d_write.cpp mi3d.cpp mi3d_c.cpp %ZOBJ% %COBJ% build\lodepng.obj /Fobuild\mi3d\ /Febuild\mi3d.dll || exit /b 1
+cl /nologo /std:c++17 /O2 /DNDEBUG /EHsc /W4 /fp:precise /MD /DMI3D_BUILD_DLL /DI3D_HAVE_ZLIB /DI3D_HAVE_CHARLS /DCHARLS_STATIC /DI3D_HAVE_LODEPNG /I%Z% /I%C%\include /I%P% /LD i3d.cpp i3d_write.cpp i3d_edit.cpp mi3d.cpp mi3d_c.cpp %ZOBJ% %COBJ% build\lodepng.obj /Fobuild\mi3d\ /Febuild\mi3d.dll || exit /b 1
+
+rem i3dtool.exe: las utilidades (pack, append, remove, compact, extract, dump, verify,
+rem anonymize, audit), con el nucleo ESTATICO (sin DLL) y DCMTK para verificar los
+rem <dicom>; y a su lado profiles\ (el perfil e11 de anonymize / audit)
+if not exist build\tool mkdir build\tool
+cl /nologo /std:c++17 /O2 /DNDEBUG /EHsc /W4 /fp:precise /MD /DI3D_HAVE_ZLIB /DI3D_HAVE_CHARLS /DCHARLS_STATIC /DI3D_HAVE_LODEPNG %DDEF% /I%Z% /I%C%\include /I%P% i3dtool.cpp i3d.cpp i3d_write.cpp i3d_edit.cpp mi3d.cpp %ZOBJ% %COBJ% build\lodepng.obj %DLIB% /Fobuild\tool\ /Febuild\i3dtool.exe || exit /b 1
+if not exist build\profiles mkdir build\profiles
+copy /y ..\profiles\*.profile build\profiles\ >nul
 
 rem lo que usa MATLAB (calllib, sin cabecera ni compilador): en matlab\ las DLL,
 rem i3d.dll y mi3d.dll, con sus prototipos i3d_proto.m y mi3d_proto.m (sin
@@ -68,11 +81,14 @@ copy /y build\mi3d.dll ..\matlab\ >nul || (
   echo build.bat: cannot copy mi3d.dll to matlab\ -- a MATLAB has it loaded: unloadlibrary mi3d
   exit /b 1
 )
-where matlab >nul 2>nul || (
+rem I3D_MATLAB: el matlab.exe a usar (p.ej. el de otra version); sin darlo, el del PATH
+set ML=matlab
+if defined I3D_MATLAB set ML="%I3D_MATLAB%"
+if not defined I3D_MATLAB where matlab >nul 2>nul || (
   echo build.bat: no matlab on the PATH -- matlab\i3d_proto.m and mi3d_proto.m NOT regenerated
   exit /b 1
 )
-matlab -batch "cd('%~dp0'); matlab_proto('%~dp0..\matlab'); matlab_proto('%~dp0..\matlab','mi3d')" || (
+%ML% -batch "cd('%~dp0'); matlab_proto('%~dp0..\matlab'); matlab_proto('%~dp0..\matlab','mi3d')" || (
   echo build.bat: matlab_proto failed -- matlab\i3d_proto.m / mi3d_proto.m NOT regenerated
   exit /b 1
 )

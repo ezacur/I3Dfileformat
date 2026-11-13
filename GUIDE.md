@@ -101,6 +101,8 @@ info.StudyDescription = "Cardiac MR"
 
 ### 4.1 Command line
 
+Every utility is in **`dist\`**, built by `build_dist.bat` (section 6): `convert_to_MI3D.exe`, `i3dtool.exe`, `i3dinfo.exe`, `I3DExplorer.exe`, `I3DAnonymizer.exe`, `I3DShell\` (Explorer thumbnails and preview) and `profiles\`. Their manual, with real examples and screenshots, is [`docs/UTILIDADES.html`](docs/UTILIDADES.html) (a copy goes to `dist\`).
+
 **`convert_to_MI3D.exe`** (`dist/`, built with `matlab/build_convert.m`) turns a folder of DICOM files into one `.mi3d` per patient and study:
 
 ```
@@ -121,12 +123,50 @@ convert_to_MI3D.exe <folder> [outdir] [-t1|-t01] [-info] [-threads N] [-droprepe
 
 It works **study by study**: all headers are read once, grouped by `StudyInstanceUID`, and each study is collected and written as soon as it is complete, with one line of progress. A study that fails does not stop the others, and a study already in `outdir` (a `.mi3d` with its `StudyInstanceUID`) is skipped, so a run can be repeated or resumed after an interruption without making copies. Files are named `<Person>.<StudyDescription>.mi3d` (`unknownPerson`, `unknownStudy_<date>` when missing). Exit code: 0 all written, 1 some study failed, 2 an error (arguments, folder). It needs the **MATLAB Runtime R2022a (9.12)**, free, on machines without MATLAB.
 
-**`i3dinfo.exe`** (`cpp/build/`) shows what the library understands of a file:
+**`i3dinfo.exe`** (`dist/`, with `i3d.dll`) shows what the library understands of a file:
 
 ```
 i3dinfo serie.i3d             geometry, blocks, info
 i3dinfo serie.i3d --header    the header as written
 i3dinfo serie.i3d --sum       also reads data: sum, min, max
+```
+
+**`i3dtool.exe`** (`dist/`, with `profiles\` next to it) does the rest, on the C++ core linked in (no DLL, no MATLAB). Nothing it does decodes or re-encodes data: members and blocks are copied byte for byte.
+
+```
+i3dtool pack      OUT.mi3d A.i3d [B.i3d ...]         several .i3d into a new .mi3d (each tagged with its own label)
+i3dtool append    F.mi3d A.i3d [...]                  at the end of an existing one, in place when the header fits its reserve
+i3dtool remove    F.mi3d N [N ...] [--compact]        take members out (they become holes; --compact drops their bytes)
+i3dtool compact   F.mi3d [--renumber]                 drop unreferenced bytes (and, with --renumber, the holes)
+i3dtool extract   F.mi3d [N ...] [--outdir D]         members to separate .i3d (byte for byte the member)
+i3dtool dump      F [--member N] [--no-hidden]        the header as text, and its hidden part (of a .mi3d: the container and every member)
+i3dtool verify    F|DIR [...]                         read everything: data, thumbnail, every crc
+i3dtool rewrite   F.i3d (--i3db | --text) [-o OUT]    the whole header obfuscated (I3Db) or as text
+i3dtool anonymize -p PROFILE F|DIR [...] (-o OUT | --outdir D | --in-place | --dry-run) [-v]
+i3dtool audit     -p PROFILE F|DIR [...] [--tsv]      what is visible that the profile would hide; file names with the PatientID
+i3dtool profile   [e11]                               print the built-in profile
+```
+
+**Anonymizing** moves each `info.*` to the visible part, to the hidden part ([SPEC 1.2](SPEC.md#12-a-hidden-part-of-the-header-decided-2026-10-23)) or out of the file, as a **profile** says, and leaves everything else as it was: grids, transform, data and thumbnail are copied byte for byte (only their `@a:b` move, by what the hidden block changes). The result is written next to the destination, read back and compared with the original (same data, same `info.*` but the removed ones) before it replaces the destination. Of a `.mi3d`, every member, keeping numbers, holes and tags; the container's summary is rebuilt. A profile is a text file, one rule per line, and **the first rule that matches wins** (no match: the key stays where it is):
+
+```
+# ACTION   PATTERN                 the key without 'info.'
+remove     PatientName
+hidden     *Date                    wildcards: * and ?
+hidden     /(Date|Time)$/           a regular expression (ECMAScript) between / /
+visible    SeriesDescription
+hidden     $*                       variables are named with their $ ($DICOMDIR$), and only patterns starting with $ match them
+notes      remove                   (.mi3d) drop the notes of the container: series descriptions and times
+keep       *
+```
+
+A variable is always in the hidden part, and cannot be removed while a `<dicom>` or a text uses it (`inUse`). `e11` is `profiles/dicom_e11.profile`: every attribute of DICOM PS3.15 Table E.1-1 (Basic Application Level Confidentiality Profile), plus what `write_I3D` adds that carries identifiers or dates (`involvedSeries`, `series.SeriesInstanceUID`, `planes.*`, `x*Datenum`, `xPerson*`), to the hidden part. Change `hidden` to `remove` where they must not be in the file at all. **The hidden part is not protection**: it keeps the casual reader away; the file name, which `convert_to_MI3D` makes from the patient, is not touched (`audit` reports it). MEASURED: `tests/check_anonymize.py` (the Python reference reader: same data bit for bit, same `info.*`, each in the part the profile says, a second pass gives the same bytes, I3Db and files without a hidden part).
+
+**`I3DAnonymizer.exe`** (`csharp/I3DAnonymizer`) is the same with a window: drop `.i3d` / `.mi3d` files or folders, and a table shows every attribute — where it is now (visible, hidden, or visible in some stacks), in how many stacks, its values, what the E.1-1 profile would do — with an action per row (keep, visible, hidden, remove; several rows at once with the keys K V H R). *Apply E.1-1 profile*, *Hide all visible*, load and save a profile, *Preview header* (the header of the result, and its hidden part) and the output file name or folder. With arguments it runs without a window, for batches:
+
+```
+I3DAnonymizer.exe --profile my.profile D:\studies --outdir D:\anonymized
+I3DAnonymizer.exe --profile e11 study.mi3d -o study.anon.mi3d
 ```
 
 ### 4.2 MATLAB
@@ -233,7 +273,7 @@ A `.mi3d` from memory has the same calls with `mi3d_` and an `mi3d_add_stack( m 
 
 ### 4.5b I3D explorer (Windows)
 
-`csharp/I3DExplorer` is a viewer for `.i3d` and `.mi3d` (inspired by the DICOM explorer of explorer4dicoms), over `I3DFile` / `MI3DFile`. Build it with `dotnet build csharp\I3DExplorer -c Release` and run `I3DExplorer.exe [files or folders...]`, or drag files and folders from Explorer and drop them anywhere on its window (several at once: all their `.i3d` / `.mi3d`, folders with their subfolders).
+`csharp/I3DExplorer` is a viewer for `.i3d` and `.mi3d` (inspired by the DICOM explorer of explorer4dicoms), over `I3DFile` / `MI3DFile`. It is `dist\I3DExplorer.exe` (or build it alone with `dotnet build csharp\I3DExplorer -c Release`); run `I3DExplorer.exe [files or folders...]`, or drag files and folders from Explorer and drop them anywhere on its window (several at once: all their `.i3d` / `.mi3d`, folders with their subfolders).
 
 - **The table** (left): **patient › study › stack** in one table that folds, closed at the patient level when it opens (▸ or a double click opens a row; ← → too). The columns are patient / study / stack, sex, age, date, study description, modality, plane and size (I×J×K×T), stacks, images (slices × instants) and bytes; a patient row adds up its studies. A click on a column sorts by it, at every level (the stacks keep their order in the file unless the column is the plane, the description or the images). It is **compact**: a branch with a single child is one row, with nothing to fold in between: a patient with one study is `Patient  ›  Study.mi3d`, a study with one stack is `Study.mi3d  ›  1: tag`. A click on a stack shows it; on a study, its first stack. It fills in the background as the files are read. The patient is the `Person` at the start of the file name (`convert_to_MI3D` names them `<Person>.<Study>.mi3d`), nothing read from inside; each stack has the colour of its **plane**.
 - **Unused** (under the table, with the same columns): what gets in the way. The middle button, Delete or right-click › *Move to unused* moves a stack, a whole study or a whole patient there, and back. What is there is not drawn in the navigator, but its image, info and thumbnail work. It is not saved.
@@ -428,15 +468,18 @@ f = c.member(2, variables={'DICOMDIR': 'E:/dicoms'})
 
 ## 6. Building
 
-`matlab/` holds ready-made `i3d.dll` and `mi3d.dll`, so MATLAB works from a fresh clone. Everything else is built from the sources (`cpp/build/` is not in git):
+`matlab/` holds ready-made `i3d.dll` and `mi3d.dll`, so MATLAB works from a fresh clone. Everything else is built from the sources (`cpp/build/`, `preview/build/` and `dist/` are not in git).
+
+**`build_dist.bat`** builds every utility and puts them together in `dist\` (`build_dist matlab` also rebuilds `convert_to_MI3D.exe`): it runs `cpp\build.bat` and `preview\build.bat`, publishes `I3DExplorer` and `I3DAnonymizer` as one `.exe` each (framework-dependent: they need the .NET 8 Desktop Runtime), and copies `i3dtool.exe`, `i3dinfo.exe`, the DLLs, `profiles\`, `I3DShell\` (with `Install.cmd` / `Uninstall.cmd`) and `docs\UTILIDADES.html`. It takes `dotnet` from the PATH or from `DOTNET`, and MATLAB from `I3D_MATLAB`. The parts, one by one:
 
 | what | how |
 |---|---|
 | DCMTK (once) | `cpp\build_dcmtk.bat`: the subset in `third_party/dcmtk-3.7.0`, static, into `cpp\build\dcmtk-install` (CMake; edit its path at the top of the script) |
-| `i3d.dll`, `mi3d.dll`, `i3dinfo.exe` | `cpp\build.bat` (MSVC 2022), into `cpp\build\`; it also copies the DLLs to `matlab\` and regenerates their prototypes. zlib, CharLS and lodepng are bundled in `third_party/` |
+| `i3d.dll`, `mi3d.dll`, `i3dinfo.exe`, `i3dtool.exe` | `cpp\build.bat` (MSVC 2022, found with `vswhere`), into `cpp\build\` (and `profiles\` next to `i3dtool.exe`); it also copies the DLLs to `matlab\` and regenerates their prototypes with the `matlab` of the PATH, or the one in `I3D_MATLAB` (`set I3D_MATLAB=C:\...\MATLAB2022a\bin\matlab.exe`). zlib, CharLS and lodepng are bundled in `third_party/` |
 | the DLLs for MATLAB | `buildI3Dlibrary` in MATLAB: unloads, rebuilds, copies the DLLs and regenerates `i3d_proto.m` / `mi3d_proto.m` |
 | `convert_to_MI3D.exe` | `build_convert` in MATLAB (MATLAB Compiler; DICOMstackCollect on the path): `dist\convert_to_MI3D.exe` |
-| C# | `dotnet build csharp\I3D` |
+| C# | `dotnet build csharp\I3D` (and `csharp\I3DExplorer`, `csharp\I3DAnonymizer`) |
+| `I3DShell.dll` | `preview\build.bat` (after `cpp\build.bat`), into `preview\build\`; `preview\Install.cmd` installs it from there, `dist\I3DShell\Install.cmd` from its own folder |
 
 The tests are listed in [SPEC section 12](SPEC.md#12-tests).
 

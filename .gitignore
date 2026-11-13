@@ -9,7 +9,7 @@ tests/out_*/
 *.asv
 __pycache__/
 
-# el ejecutable de build_convert (MATLAB Compiler)
+# las utilidades compiladas: build_dist.bat las regenera (y build_convert, convert_to_MI3D.exe)
 dist/
 
 # lo que compilan build_dcmtk.bat y build.bat: se regenera desde third_party/ y cpp/

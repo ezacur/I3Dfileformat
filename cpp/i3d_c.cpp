@@ -2,6 +2,7 @@
 // excepciones: ninguna cruza la frontera (ver i3d_c.h).
 #include "i3d_c.h"
 #include "i3d.hpp"
+#include "i3d_edit.hpp"
 #include <string>
 #include <memory>
 #include <map>
@@ -30,6 +31,25 @@ static thread_local std::string g_err , g_err_id;
     return 0;                                                                 \
   } while( 0 )
 
+static thread_local std::string g_report;
+static const char *where_( char c ){ return c == 'V' ? "visible" : c == 'H' ? "hidden" : "removed"; }
+static std::string report_( const std::vector<i3d::edit::Change> &C ){
+  std::string r;
+  for( const auto &c : C ) r += std::to_string( c.member ) + "\t" + c.key + "\t" + where_( c.from ) + "\t" + where_( c.to ) + "\n";
+  return r;
+}
+static int anon_( const char *src , const char *dst , const char *profile ){
+  g_report.clear();
+  if( !src || !profile ){ g_err = "i3d_anonymize: NULL src or profile";  g_err_id = "badInput";  return -1; }
+  try {
+    const i3d::edit::Profile P = i3d::edit::Profile::parse( profile );
+    if( dst ) g_report = report_( i3d::edit::anonymize( src , dst , P ) );
+    else { i3d::File F( src );  g_report = report_( i3d::edit::preview( F , P ) ); }
+    return 0;
+  }
+  catch( const i3d::Error &e ){ g_err = e.what(); g_err_id = e.id; return 1; }
+  catch( const std::exception &e ){ g_err = e.what(); g_err_id = "internal"; return 2; }
+}
 extern "C" {
 
 i3d_file *i3d_open( const char *path ){ return i3d_open_vars( path , 0 , nullptr , nullptr ); }
@@ -220,12 +240,20 @@ const char *i3d_entry_value( i3d_file *f , int e ){ auto p = entry_( f , e ); re
 const char *i3d_header( i3d_file *f ){ return f ? f->F->header().c_str() : ""; }
 int64_t i3d_binary_start( i3d_file *f ){ return f ? f->F->binary_start() : -1; }
 int i3d_is_hidden( i3d_file *f ){ return f ? ( f->F->hidden() ? 1 : 0 ) : -1; }
+const char *i3d_hidden_text( i3d_file *f ){ return f ? f->F->hidden_text().c_str() : ""; }
 
 // ---- el escritor
 i3d_writer *i3d_new( void ){ try { return new i3d_writer; } catch( ... ){ return nullptr; } }
 void i3d_free( i3d_writer *w ){ delete w; }
 const char *i3d_wlast_error( const i3d_writer *w ){ return w ? w->err.c_str() : "NULL writer"; }
 const char *i3d_wlast_error_id( const i3d_writer *w ){ return w ? w->err_id.c_str() : "badInput"; }
+
+int i3d_anonymize( const char *src , const char *dst , const char *profile ){
+  if( !dst ){ g_err = "i3d_anonymize: NULL dst";  g_err_id = "badInput";  return -1; }
+  return anon_( src , dst , profile );
+}
+int i3d_anonymize_preview( const char *src , const char *profile ){ return anon_( src , nullptr , profile ); }
+const char *i3d_anonymize_report( void ){ return g_report.c_str(); }
 
 } // extern "C"
 

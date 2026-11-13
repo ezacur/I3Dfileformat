@@ -96,6 +96,7 @@ const char *mi3d_entry_subs( mi3d_file *m , int e ){ auto p = entry_( m , e ); r
 const char *mi3d_entry_value( mi3d_file *m , int e ){ auto p = entry_( m , e ); return p ? p->value.c_str() : ""; }
 
 const char *mi3d_header( mi3d_file *m ){ return m ? m->C->header().c_str() : ""; }
+const char *mi3d_hidden_text( mi3d_file *m ){ return m ? m->C->hidden_text().c_str() : ""; }
 int64_t mi3d_binary_start( mi3d_file *m ){ return m ? m->C->binary_start() : -1; }
 
 int mi3d_write_files( const char *path , int n , const char **files , const char **tags , int64_t reserve , const char *comment , int lazykeep ){
@@ -255,5 +256,26 @@ int mi3d_write( mi3d_writer *m , const char *path ){
     i3d::mi3d::write( path , m->S , m->reserve , m->comment , m->lazykeep , m->nhead );
   } );
 }
+
+static thread_local std::string g_report;
+static const char *where_( char c ){ return c == 'V' ? "visible" : c == 'H' ? "hidden" : "removed"; }
+static int anon_( const char *src , const char *dst , const char *profile , const char *comment ){
+  g_report.clear();
+  if( !src || !profile ){ g_err = "mi3d_anonymize: NULL src or profile";  g_err_id = "badInput";  return -1; }
+  try {
+    const i3d::edit::Profile P = i3d::edit::Profile::parse( profile );
+    const auto C = dst ? i3d::mi3d::anonymize( src , dst , P , comment ? comment : "" ) : i3d::mi3d::anonymize_preview( src , P );
+    for( const auto &c : C ) g_report += std::to_string( c.member ) + "\t" + c.key + "\t" + where_( c.from ) + "\t" + where_( c.to ) + "\n";
+    return 0;
+  }
+  catch( const i3d::Error &e ){ g_err = e.what(); g_err_id = e.id; return 1; }
+  catch( const std::exception &e ){ g_err = e.what(); g_err_id = "internal"; return 2; }
+}
+int mi3d_anonymize( const char *src , const char *dst , const char *profile , const char *comment ){
+  if( !dst ){ g_err = "mi3d_anonymize: NULL dst";  g_err_id = "badInput";  return -1; }
+  return anon_( src , dst , profile , comment );
+}
+int mi3d_anonymize_preview( const char *src , const char *profile ){ return anon_( src , nullptr , profile , nullptr ); }
+const char *mi3d_anonymize_report( void ){ return g_report.c_str(); }
 
 } // extern "C"

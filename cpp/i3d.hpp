@@ -133,6 +133,15 @@ public:
   const std::string &header() const { return header_; }
   bool    hidden() const { return hidden_; }                // SPEC 1.1
   int64_t binary_start() const { return b0_; }           // desde el inicio del fichero (o del miembro)
+  // el texto de la parte <hidden> (SPEC 1.2) TAL CUAL, con sus comentarios, en LF;
+  // "" si no la hay. Lo que header() no ensena
+  const std::string &hidden_text() const { return hidden_text_; }
+  // de donde salen los bytes: la ruta (o el nombre, si es de un Source), la ventana
+  // [window_base, window_base + window_size) y si es un fichero en disco
+  const std::string &path() const { return path_; }
+  int64_t window_base() const { return base_; }
+  int64_t window_size() const { return size_; }
+  bool    on_disk() const { return !src_; }
 
   // thumbnail (SPEC 7): si lo hay, su descriptor (lanza noThumbnail si no), y sus
   // bytes decodificados, uint8 en orden columna {filas cols}, {filas cols 1 frames} o RGB {filas cols 3 frames}
@@ -147,7 +156,7 @@ public:
   static std::vector<double> parse_numbers( const std::string &value , const std::string &what , int line );
 
 private:
-  std::string path_ , header_;
+  std::string path_ , header_ , hidden_text_;
   int64_t base_ = 0 , size_ = 0;                // la ventana del fichero: [base_, base_+size_)
   std::shared_ptr<const Source> src_;           // de un Source (en memoria...): path_ es solo un nombre
   bool hidden_ = false;
@@ -201,11 +210,12 @@ public:
 
   const std::vector<Entry> &entries() const { return entries_; }   // con las de la parte <hidden>
   const std::string &header() const { return header_; }             // TAL CUAL, sin desplegar
+  const std::string &hidden_text() const { return hidden_text_; }   // su parte <hidden>, tal cual ("" si no la hay)
   int64_t binary_start() const { return b0_; }
   const std::string &path() const { return path_; }
 
 private:
-  std::string path_ , header_;
+  std::string path_ , header_ , hidden_text_;
   std::shared_ptr<const Source> src_;
   int64_t b0_ = 0 , size_ = 0;
   int N_ = 0;
@@ -326,6 +336,7 @@ namespace detail {
   // todo o nada: a un temporal al lado y un renombrado al final
   void write_atomic( const std::string &path , const std::vector<Chunk> &chunks );
   std::vector<uint8_t> hide_block( const std::string &text );     // un bloque <hidden> (SPEC 1.2)
+  std::vector<uint8_t> i3db_header( const std::string &text );    // la cabecera I3Db entera: "I3Db" | L | lo oculto (SPEC 1.1)
   std::string now_text();                                         // "2026-10-25 10:00:00"
   bool utf8_valid( const std::string &t );                        // UTF-8 valido, como lo exige el lector (SPEC 1)
   // la ruta UTF-8 para abrir, renombrar o borrar; en Windows, una larga (>= 200)

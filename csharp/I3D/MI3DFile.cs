@@ -57,6 +57,15 @@ internal static class MNative
     public static extern IntPtr mi3d_entry_value( MI3DHandle m , int e );
     [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
     public static extern IntPtr mi3d_header( MI3DHandle m );
+    [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
+    public static extern IntPtr mi3d_hidden_text( MI3DHandle m );
+    [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
+    public static extern int mi3d_anonymize( [MarshalAs( UnmanagedType.LPUTF8Str )] string src , [MarshalAs( UnmanagedType.LPUTF8Str )] string dst ,
+                                             [MarshalAs( UnmanagedType.LPUTF8Str )] string profile , [MarshalAs( UnmanagedType.LPUTF8Str )] string? comment );
+    [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
+    public static extern int mi3d_anonymize_preview( [MarshalAs( UnmanagedType.LPUTF8Str )] string src , [MarshalAs( UnmanagedType.LPUTF8Str )] string profile );
+    [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
+    public static extern IntPtr mi3d_anonymize_report();
 }
 
 /// <summary>Un contenedor .mi3d abierto: varios .i3d (los miembros 1..Count, con
@@ -134,4 +143,59 @@ public sealed class MI3DFile : IDisposable
 
     /// <summary>La cabecera del contenedor tal cual (sin desplegar su parte &lt;hidden&gt;).</summary>
     public string Header => Str( MNative.mi3d_header( h ) );
+
+    /// <summary>La parte &lt;hidden&gt; de la cabecera del contenedor, tal cual ("" si no la hay).</summary>
+    public string HiddenText => Str( MNative.mi3d_hidden_text( h ) );
+}
+
+/// <summary>Lo que cambia de una clave al anonimizar: de donde a donde.</summary>
+public enum I3DPlace { Visible , Hidden , Removed }
+public sealed record I3DChange( int Member , string Key , I3DPlace From , I3DPlace To );
+
+/// <summary>Editar la cabecera de un .i3d o un .mi3d sin tocar los datos (cpp/i3d_edit.hpp):
+/// cada info.* a la vista, a la parte oculta o fuera, segun un PERFIL (su texto: una
+/// regla por linea, "keep|visible|hidden|remove PATRON", gana la primera que casa).</summary>
+public static class I3DEdit
+{
+    /// <summary>True si path es un contenedor .mi3d (empieza por "MI3D").</summary>
+    public static bool IsMI3D( string path )
+    {
+        using var s = File.OpenRead( path );
+        var b = new byte[4];
+        return s.Read( b , 0 , 4 ) == 4 && b[0] == 'M' && b[1] == 'I' && b[2] == '3' && b[3] == 'D';
+    }
+
+    /// <summary>src a dst (puede ser src), todo o nada: lo que cambio.</summary>
+    public static IReadOnlyList<I3DChange> Anonymize( string src , string dst , string profile , string? comment = null )
+    {
+        ArgumentNullException.ThrowIfNull( src );  ArgumentNullException.ThrowIfNull( dst );  ArgumentNullException.ThrowIfNull( profile );
+        return IsMI3D( src ) ? Run( MNative.mi3d_anonymize( src , dst , profile , comment ) , true )
+                             : Run( Native.i3d_anonymize( src , dst , profile ) , false );
+    }
+
+    /// <summary>Lo que haria <see cref="Anonymize"/>, sin escribir nada.</summary>
+    public static IReadOnlyList<I3DChange> Preview( string src , string profile )
+    {
+        ArgumentNullException.ThrowIfNull( src );  ArgumentNullException.ThrowIfNull( profile );
+        return IsMI3D( src ) ? Run( MNative.mi3d_anonymize_preview( src , profile ) , true )
+                             : Run( Native.i3d_anonymize_preview( src , profile ) , false );
+    }
+
+    static string Str( IntPtr p ) => p == IntPtr.Zero ? "" : Marshal.PtrToStringUTF8( p ) ?? "";
+
+    static IReadOnlyList<I3DChange> Run( int rc , bool m )
+    {
+        if( rc != 0 )
+            throw m ? new I3DException( Str( MNative.mi3d_last_error_id_null( IntPtr.Zero ) ) , Str( MNative.mi3d_last_error_null( IntPtr.Zero ) ) )
+                    : new I3DException( Str( Native.i3d_last_error_id_null( IntPtr.Zero ) ) , Str( Native.i3d_last_error_null( IntPtr.Zero ) ) );
+        var r = new List<I3DChange>();
+        foreach( var line in Str( m ? MNative.mi3d_anonymize_report() : Native.i3d_anonymize_report() ).Split( '\n' , StringSplitOptions.RemoveEmptyEntries ) )
+        {
+            var p = line.Split( '\t' );
+            if( p.Length != 4 ) continue;
+            r.Add( new I3DChange( int.Parse( p[0] ) , p[1] , Place( p[2] ) , Place( p[3] ) ) );
+        }
+        return r;
+    }
+    static I3DPlace Place( string s ) => s == "visible" ? I3DPlace.Visible : s == "hidden" ? I3DPlace.Hidden : I3DPlace.Removed;
 }

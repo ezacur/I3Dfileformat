@@ -209,6 +209,7 @@ void write_atomic( const std::string &path , const std::vector<Chunk> &chunks ){
 }
 
 std::vector<uint8_t> hide_block( const std::string &text ){ return hide_( text , HIDD_SEED , HIDD_MULT ); }
+std::vector<uint8_t> i3db_header( const std::string &text ){ return i3db_( text ); }
 
 std::string now_text(){
   char b[64];  std::time_t now = std::time( nullptr );  std::tm tm{};

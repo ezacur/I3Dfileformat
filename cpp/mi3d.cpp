@@ -484,6 +484,49 @@ void compact( const std::string &f , bool renumber , int64_t reserve , const std
   write_full_( f , L , N , reserve_( reserve ) , comment_( comment , "mi3d_compact" , L.size() ) , nh );
 }
 
+std::vector<edit::Change> anonymize_preview( const std::string &src , const edit::Profile &P ){
+  Container C( src );
+  std::vector<edit::Change> R;
+  for( int n = 1 ; n <= C.count() ; n++ ){
+    if( !C.present( n ) ) continue;
+    int64_t base = 0 , size = 0;
+    C.window( n , base , size );
+    File S( src , {} , base , size );
+    for( edit::Change c : edit::preview( S , P ) ){ c.member = n;  R.push_back( c ); }
+  }
+  return R;
+}
+
+std::vector<edit::Change> anonymize( const std::string &src , const std::string &dst , const edit::Profile &P , const std::string &comment ){
+  int N = 0;  std::unique_ptr<Container> C;
+  std::string nh;  std::vector<M> L = load_( src , N , C , nh );
+  if( L.empty() ) throw Error( "badInput" , "'" + src + "' has no members" );
+  // un Lazy con rutas relativas se resuelve desde la carpeta del contenedor
+  if( folder_( src ) != folder_( dst ) )
+    for( const M &m : L ) if( m.lazyrel )
+      throw Error( "lazyFolder" , "member " + i2s( m.n ) + " of '" + src + "' is Lazy with RELATIVE paths: from the folder of '" + dst +
+                   "' they would not resolve (SPEC 14.2). Write it next to the original." );
+  // cada miembro editado, a un .i3d temporal al lado de dst (y fuera al final)
+  std::vector<std::string> tmp;
+  struct Rm { std::vector<std::string> *t; ~Rm(){ for( auto &p : *t ){ std::error_code ec;  std::filesystem::remove( u8p( p ) , ec ); } } } rm{ &tmp };
+  std::vector<edit::Change> R;
+  std::vector<std::string> files , tg;  std::vector<int> ns;
+  for( const M &m : L ){
+    File S( src , {} , m.src.off , m.src.len );
+    edit::Plan p = edit::plan( S , P );
+    tmp.push_back( dst + ".member" + i2s( m.n ) + ".tmp" );
+    edit::commit( S , p , tmp.back() );
+    for( edit::Change c : p.changes ){ c.member = m.n;  R.push_back( c ); }
+    files.push_back( tmp.back() );  tg.push_back( m.tag );  ns.push_back( m.n );
+  }
+  std::vector<M> A = new_( dst , files , ns , &tg , true );
+  for( size_t i = 0 ; i < A.size() ; i++ ) if( P.notes ) A[i].note = L[i].note;
+  C.reset();
+  write_full_( dst , A , N , 8192 , comment_( comment , "i3d_anonymize" , A.size() ) , nh );
+  Container check( dst );                                // que se lee
+  return R;
+}
+
 int append( const std::string &f , const std::vector<std::string> &files , const std::vector<std::string> *tg , int64_t reserve ,
             const std::string &comment , bool lazykeep ){
   if( files.empty() || std::any_of( files.begin() , files.end() , []( const std::string &s ){ return s.empty(); } ) )

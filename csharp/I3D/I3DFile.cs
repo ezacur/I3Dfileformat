@@ -99,6 +99,15 @@ internal static class Native
     [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
     public static extern int i3d_is_hidden( I3DHandle f );
     [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
+    public static extern IntPtr i3d_hidden_text( I3DHandle f );
+    [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
+    public static extern int i3d_anonymize( [MarshalAs( UnmanagedType.LPUTF8Str )] string src , [MarshalAs( UnmanagedType.LPUTF8Str )] string dst ,
+                                            [MarshalAs( UnmanagedType.LPUTF8Str )] string profile );
+    [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
+    public static extern int i3d_anonymize_preview( [MarshalAs( UnmanagedType.LPUTF8Str )] string src , [MarshalAs( UnmanagedType.LPUTF8Str )] string profile );
+    [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
+    public static extern IntPtr i3d_anonymize_report();
+    [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
     public static extern int i3d_info_count( I3DHandle f );
     [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
     public static extern IntPtr i3d_info_key( I3DHandle f , int i );
@@ -405,4 +414,26 @@ public sealed class I3DFile : IDisposable
 
     /// <summary>True si el fichero es la variante con la cabecera oculta (I3Db).</summary>
     public bool IsHidden => Native.i3d_is_hidden( h ) == 1;
+
+    /// <summary>La parte &lt;hidden&gt; de la cabecera (SPEC 1.2) tal cual, con sus
+    /// comentarios; "" si no la hay. Lo que <see cref="Header"/> no ensena.</summary>
+    public string HiddenText => Str( Native.i3d_hidden_text( h ) );
+
+    /// <summary>Las claves info.* que estan A LA VISTA: las que empiezan una linea del
+    /// texto de la cabecera tal cual (las de la parte oculta no estan en el). En un
+    /// I3Db no hay ninguna: toda la cabecera esta ofuscada.</summary>
+    public HashSet<string> VisibleInfoKeys
+    {
+        get
+        {
+            var V = new HashSet<string>();
+            if( IsHidden ) return V;
+            foreach( var line in Header.Split( '\n' ) )
+            {
+                var m = System.Text.RegularExpressions.Regex.Match( line , @"^info\.([A-Za-z0-9_.]+)\s*[\[(=]" );
+                if( m.Success ) V.Add( m.Groups[1].Value );
+            }
+            return V;
+        }
+    }
 }

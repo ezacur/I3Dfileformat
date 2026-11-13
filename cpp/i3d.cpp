@@ -733,7 +733,8 @@ static std::vector<Entry> parse_lines( const std::string &text , const char *mag
 // que se vuelca (i3d_header, i3dinfo --header, showI3Dfile) sigue sin mostrarla.
 // La ventana del fichero (base, size) y su binario (b0): la de un .i3d, la de un
 // miembro o la de un .mi3d (SPEC 14.3)
-static void expand_hidden( std::vector<Entry> &E , const std::string &path , const Source *src , int64_t base , int64_t size , int64_t b0 ){
+static void expand_hidden( std::vector<Entry> &E , const std::string &path , const Source *src , int64_t base , int64_t size , int64_t b0 ,
+                           std::string *raw = nullptr ){
   size_t at = E.size();
   for( size_t q = 0 ; q < E.size() ; q++ ) if( E[q].key == "header" ){
     if( at != E.size() ) throw Error( "badHeader" , where( E[q].line ) + "repeated key 'header'" );
@@ -757,6 +758,7 @@ static void expand_hidden( std::vector<Entry> &E , const std::string &path , con
   check_utf8( text , "the <hidden> part of the header" , -1 );
   // el crc es opcional (el escritor no lo pone, SPEC 1.2); si esta, se cumple
   if( d.has_crc && c != d.crc ) throw Error( "badCRC" , where( h.line ) + "the <hidden> part of the header fails its crc" );
+  if( raw ) *raw = text;                                   // tal cual, con sus comentarios (i3dtool dump, anonymize)
   auto H = parse_lines( text , nullptr , -1 );
   for( auto &e : H ) if( e.key == "header" )
     throw Error( "badHeader" , where( e.line ) + "a <hidden> part of the header cannot hold another 'header'" );
@@ -765,7 +767,7 @@ static void expand_hidden( std::vector<Entry> &E , const std::string &path , con
 
 void File::parse_header_(){
   entries_ = parse_lines( header_ , "I3D" , +1 );
-  expand_hidden( entries_ , path_ , src_.get() , base_ , size_ , b0_ );
+  expand_hidden( entries_ , path_ , src_.get() , base_ , size_ , b0_ , &hidden_text_ );
 
   // claves sin ( ) aparecen una vez
   for( size_t a = 0 ; a < entries_.size() ; a++ ){
@@ -1515,7 +1517,7 @@ Container::Container( std::shared_ptr<const Source> src , const std::string &pat
   header_ = read_text_header( f , size_ , path , b0_ );
   check_utf8( header_ , "'" + path + "'" , +1 );
   entries_ = parse_lines( header_ , "MI3D" , +1 );
-  expand_hidden( entries_ , path_ , src_.get() , 0 , size_ , b0_ );
+  expand_hidden( entries_ , path_ , src_.get() , 0 , size_ , b0_ , &hidden_text_ );
 
   // claves sin ( ) aparecen una vez (i3d lleva siempre la suya)
   for( size_t a = 0 ; a < entries_.size() ; a++ ){

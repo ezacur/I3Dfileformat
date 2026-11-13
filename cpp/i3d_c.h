@@ -115,6 +115,9 @@ I3D_API const char *i3d_entry_value( i3d_file *f , int e );
  * 1.2) sigue oculta en ella -- es el volcado --. i3d_entry si da sus entradas */
 I3D_API const char *i3d_header( i3d_file *f );
 I3D_API int         i3d_is_hidden( i3d_file *f );   /* 1 si el fichero es la variante I3Db */
+/* la parte <hidden> de la cabecera (SPEC 1.2) TAL CUAL, con sus comentarios, en LF;
+ * "" si no la hay. Lo que i3d_header no ensena */
+I3D_API const char *i3d_hidden_text( i3d_file *f );
 
 /* donde empieza el binario, desde el inicio del fichero (o de la ventana) */
 I3D_API int64_t     i3d_binary_start( i3d_file *f );
@@ -205,6 +208,17 @@ I3D_API int i3d_write( i3d_writer *w , const char *path );          /* todo o na
 /* la cabecera de src en claro y su binario byte a byte, a dst: hidden 1, oculta
  * (I3Db, SPEC 1.1); 0, en texto. dst puede ser src. Error: i3d_last_error(NULL) */
 I3D_API int i3d_rewrite( const char *src , const char *dst , int hidden );
+
+/* la cabecera de src editada segun un PERFIL (su texto: una regla por linea,
+ * "keep|visible|hidden|remove PATRON", ver cpp/i3d_edit.hpp), a dst (puede ser src):
+ * cada info.* a la vista, a la parte oculta, o fuera; los datos, byte a byte. Todo
+ * o nada, y el resultado se comprueba antes de sustituir a dst. Error:
+ * i3d_last_error(NULL). _preview: lo mismo sin escribir nada. Lo que cambia, en
+ * i3d_anonymize_report(): una linea por clave, "0<TAB>clave<TAB>de<TAB>a" con de / a
+ * visible, hidden o removed (vive hasta la siguiente llamada en el mismo hilo) */
+I3D_API int         i3d_anonymize( const char *src , const char *dst , const char *profile );
+I3D_API int         i3d_anonymize_preview( const char *src , const char *profile );
+I3D_API const char *i3d_anonymize_report( void );
 
 /* un double como lo escribe la cabecera: la forma mas corta que vuelve EXACTA,
  * con ".0" si es entero (SPEC 2). La cadena vive hasta la siguiente llamada en

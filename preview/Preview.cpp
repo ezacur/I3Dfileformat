@@ -23,6 +23,19 @@
 namespace {
 
 const wchar_t *CLASS_NAME = L"I3DPreviewWindow";
+
+// GetDpiForWindow (Windows 10 1607) buscada al ejecutar: asi compila con cualquier Windows SDK
+// (el 10.0.10240 no la declara) y, sin ella, los ppp de la pantalla
+UINT DpiOf(HWND w)
+{
+    using F = UINT(WINAPI *)(HWND);
+    static const F f = (F)(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
+    if (f) return f(w);
+    HDC dc = GetDC(w);
+    const int d = dc ? GetDeviceCaps(dc, LOGPIXELSY) : 96;
+    if (dc) ReleaseDC(w, dc);
+    return (UINT)d;
+}
 enum { MSG_DATA = WM_APP + 1, MSG_THUMBS = WM_APP + 2, TIMER_CINE = 1 };
 const int64_t MAX_VOXELS = 64LL << 20;          // los que se pasan a float (256 MB)
 
@@ -249,7 +262,7 @@ private:
         wnd = CreateWindowExW(0, CLASS_NAME, L"", WS_CHILD | WS_CLIPCHILDREN, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
                               parent, nullptr, g_module, this);
         if (!wnd) return false;
-        dpi = (int)GetDpiForWindow(wnd);
+        dpi = (int)DpiOf(wnd);
         if (dpi <= 0) dpi = 96;
         font = CreateFontW(-S(12), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
         bold = CreateFontW(-S(12), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");

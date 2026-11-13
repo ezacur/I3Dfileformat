@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <PlatformTarget>x64</PlatformTarget>
+    <AssemblyName>I3DAnonymizer</AssemblyName>
+    <RootNamespace>I3DAnonymizer</RootNamespace>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- I3DFile, MI3DFile, I3DEdit y, con ellos, i3d.dll y mi3d.dll junto al .exe -->
+    <ProjectReference Include="..\I3D\I3D.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- el perfil DICOM E.1-1 de serie, en profiles\ junto al .exe (como i3dtool) -->
+    <None Include="..\..\profiles\*.profile" Link="profiles\%(Filename)%(Extension)">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+
+</Project>
