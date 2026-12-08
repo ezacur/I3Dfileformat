@@ -52,26 +52,61 @@ struct Profile {
   Act decide( const std::string &key ) const { const Rule *r = match( key );  return r ? r->act : Act::keep; }
 };
 
-// lo que cambia de una clave: de donde a donde ('V' a la vista, 'H' oculta, '-' quitada)
-struct Change { std::string key;  char from = 'V' , to = 'V';  int member = 0; };   // member: 0 un .i3d, n el miembro de un .mi3d
+// EL GUION DE EDICION (i3d_edit, mi3d_edit, MI3D Editor): una orden por linea,
+// sobre claves EXACTAS (con o sin 'info.'; una variable con sus $); '#' al
+// principio de la linea es un comentario.
+//
+//   set      SeriesDescription = "SA cine (revisada)"     el valor, como en la cabecera:
+//   set      SliceThickness = 8.0                         textos "...", numeros, o un JSON
+//   set      ReferringPhysicianName = {"vr":"PN"}         {...} / [...] (SPEC 7.1)
+//   set      $DICOMDIR$ = "E:/estudios/x"                 una variable: un texto, en la parte oculta
+//   visible  PatientID          hidden  StudyDate         remove  OtherPatientIDs
+//
+// set cambia el valor de una clave que existe (en su parte y su sitio) o la ANADE
+// (a la vista; una variable, a la oculta); visible/hidden/remove la mueven o la
+// quitan, como en un perfil. Una clave sale una vez como mucho en set y otra en
+// las demas (set + remove de la misma: badScript)
+struct Script {
+  Profile moves;                                     // visible / hidden / remove, exactas
+  std::map<std::string,std::string> sets;            // "info.KEY" o "$NAME$" -> el valor, tal cual se escribe
+  static Script parse( const std::string &text );    // errores: badScript, con la linea
+};
+
+// lo que cambia de una clave: de donde a donde ('V' a la vista, 'H' oculta, '-'
+// quitada, '+' no estaba); value: su valor cambia (set)
+struct Change { std::string key;  char from = 'V' , to = 'V';  int member = 0;  bool value = false; };   // member: 0 un .i3d, n el miembro de un .mi3d
 
 // el fichero nuevo, en trozos: la cabecera, el bloque <hidden> (o nada) y el resto
 // del binario del original (un rango del fichero de F)
 struct Plan {
   std::vector<uint8_t> head , hidden;
   detail::Chunk tail;
+  // (2026-11-30, la auditoria FM111) un bloque <folded>/<hidden> viejo que cae DENTRO de tail
+  // (no es el primero del binario): sus bytes [wipe_off, wipe_off + wipe_len), desde el
+  // principio de tail, se escriben a cero; si no, el original quedaba entero en el fichero
+  int64_t wipe_off = -1 , wipe_len = 0;
   std::vector<Change> changes;                       // solo las claves que cambian
+  // (2026-11-30, la auditoria FM101) los textos de los info.* que dejan de estar a la vista
+  // (a la parte oculta o fuera): el comentario de la primera linea que cite alguno se quita, y
+  // mi3d::anonymize hace lo mismo con la etiqueta del miembro
+  std::vector<std::string> unseen;
+  bool first_comment_dropped = false;
 };
 
-// el plan para F (un .i3d, o un miembro de un .mi3d: su ventana del fichero)
-Plan plan( const File &F , const Profile &P );
+// el plan para F (un .i3d, o un miembro de un .mi3d: su ventana del fichero);
+// sets: ademas, los valores que cambian o se anaden (Script::sets)
+Plan plan( const File &F , const Profile &P , const std::map<std::string,std::string> *sets = nullptr );
 std::vector<Change> preview( const File &F , const Profile &P );
 // src -> dst (dst puede ser src), todo o nada; el resultado se vuelve a abrir y se
 // comprueba (que tenga lo mismo que src salvo las info.* que se quitan) antes de
 // sustituir a dst
 std::vector<Change> anonymize( const std::string &src , const std::string &dst , const Profile &P );
+// lo mismo con un guion (Script): ademas de mover y quitar, cambia y anade valores.
+// La comprobacion exige que cada clave de set tenga, releida, exactamente su valor
+std::vector<Change> apply( const std::string &src , const std::string &dst , const Script &S );
+std::vector<Change> apply_preview( const File &F , const Script &S );
 // los Plan escritos a un fichero, comprobado contra F, y renombrado a dst
-void commit( const File &F , const Plan &p , const std::string &dst );
+void commit( const File &F , const Plan &p , const std::string &dst , const std::map<std::string,std::string> *sets = nullptr );
 
 } // namespace edit
 } // namespace i3d

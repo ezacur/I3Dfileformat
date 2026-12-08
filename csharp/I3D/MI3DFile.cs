@@ -60,6 +60,16 @@ internal static class MNative
     [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
     public static extern IntPtr mi3d_hidden_text( MI3DHandle m );
     [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
+    public static extern int mi3d_header_crc( MI3DHandle m );
+    [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
+    public static extern IntPtr mi3d_header_crc_message( MI3DHandle m );
+    [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
+    public static extern int mi3d_registration_has( MI3DHandle m );                        // DF104
+    [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
+    public static extern IntPtr mi3d_registration_target( MI3DHandle m );
+    [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
+    public static extern int mi3d_registration_transformation( MI3DHandle m , [Out] double[] out16 );
+    [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
     public static extern int mi3d_anonymize( [MarshalAs( UnmanagedType.LPUTF8Str )] string src , [MarshalAs( UnmanagedType.LPUTF8Str )] string dst ,
                                              [MarshalAs( UnmanagedType.LPUTF8Str )] string profile , [MarshalAs( UnmanagedType.LPUTF8Str )] string? comment );
     [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
@@ -146,6 +156,30 @@ public sealed class MI3DFile : IDisposable
 
     /// <summary>La parte &lt;hidden&gt; de la cabecera del contenedor, tal cual ("" si no la hay).</summary>
     public string HiddenText => Str( MNative.mi3d_hidden_text( h ) );
+
+    /// <summary>La headercrc de la cabecera del contenedor (FM115), como
+    /// <see cref="I3DFile.HeaderCrc"/>: 1 cuadra, 0 no la lleva, -1 no cuadra (se lee igual).</summary>
+    public int HeaderCrc => MNative.mi3d_header_crc( h );
+    public string HeaderCrcMessage => Str( MNative.mi3d_header_crc_message( h ) );
+
+    /// <summary>El corregistro de la cabecera del CONTENEDOR (SPEC 14.1, 3.3; 2026-12-01, la
+    /// auditoria DF104), como <see cref="I3DFile.RegistrationTarget"/>: null si no lo dice.
+    /// El de cada miembro, en su <see cref="I3DFile"/>.</summary>
+    public string? RegistrationTarget => ( MNative.mi3d_registration_has( h ) & 1 ) != 0 ? Str( MNative.mi3d_registration_target( h ) ) : null;
+    /// <summary>La afin 4x4 [fila, columna] del contenedor, o null si no la lleva (la identidad).</summary>
+    public double[,]? RegistrationTransformation
+    {
+        get
+        {
+            if( ( MNative.mi3d_registration_has( h ) & 2 ) == 0 ) return null;
+            var a = new double[16];
+            if( MNative.mi3d_registration_transformation( h , a ) != 0 )
+                throw new I3DException( Str( MNative.mi3d_last_error_id( h ) ) , Str( MNative.mi3d_last_error( h ) ) );
+            var m = new double[4, 4];
+            for( int r = 0 ; r < 4 ; r++ ) for( int c = 0 ; c < 4 ; c++ ) m[r, c] = a[4 * r + c];   // por filas
+            return m;
+        }
+    }
 }
 
 /// <summary>Lo que cambia de una clave al anonimizar: de donde a donde.</summary>

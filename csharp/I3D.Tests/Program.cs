@@ -136,6 +136,18 @@ static class Program
         {
             Ok( f.IsHidden , "hidden: IsHidden" );
             Ok( f.Header.StartsWith( "I3D" ) , "hidden: header in clear" );
+            Ok( f.HeaderCrc == 1 , $"hidden: HeaderCrc {f.HeaderCrc} (i3d_rewrite seals it)" );
+        }
+        // la headercrc (FM115): sin ella 0; sellada 1; una cifra cambiada -1, y se lee igual
+        using( var f = I3DFile.Open( Path.Combine( specialDir , "utf8.i3d" ) ) )
+            Ok( f.HeaderCrc == 0 && f.HeaderCrcMessage == "" , $"crc: none -> {f.HeaderCrc}" );
+        using( var f = I3DFile.Open( Path.Combine( specialDir , "sealed.i3d" ) ) )
+            Ok( f.HeaderCrc == 1 , $"crc: sealed -> {f.HeaderCrc}" );
+        using( var f = I3DFile.Open( Path.Combine( specialDir , "crc_bad.i3d" ) ) )
+        {
+            Ok( f.HeaderCrc == -1 && f.HeaderCrcMessage.Contains( "reseal" ) , $"crc: changed -> {f.HeaderCrc} {f.HeaderCrcMessage}" );
+            Ok( f.X.Length == 2 && f.X[1] == 7.0 , "crc: changed, read all the same (X = 0 7)" );
+            Console.WriteLine( $"  crc_bad -> {f.HeaderCrc}: {f.HeaderCrcMessage}" );
         }
         using( var f = I3DFile.Open( Path.Combine( specialDir , "png.i3d" ) ) )
         {
@@ -192,11 +204,34 @@ static class Program
             }
             Ok( c.Entries.Count( e => e.Key == "i3d" ) == members.Count( m => m is not null ) , "mi3d: Entries i3d(n)" );
             Ok( c.Header.StartsWith( "MI3D" ) , "mi3d: Header" );
+            Ok( c.HeaderCrc == 1 , $"mi3d: HeaderCrc {c.HeaderCrc}" );
             try { c.Present( members.Length + 1 ); Ok( false , "mi3d: n > N accepted" ); }
             catch( I3DException e ) { Ok( e.Id == "badIndex" , $"mi3d: n > N -> {e.Id}" ); }
             try { using var x = MI3DFile.Open( Path.Combine( specialDir , "utf8.i3d" ) ); Ok( false , "mi3d: an .i3d accepted" ); }
             catch( I3DException e ) { Ok( e.Id == "badMagic" , $"mi3d: an .i3d -> {e.Id}" ); Console.WriteLine( $"  mi3d: an .i3d -> [{e.Id}]" ); }
             Console.WriteLine( $"  mi3d: {members.Length} members ({members.Count( m => m is null )} hole) read through MI3DFile" );
+        }
+
+        // el corregistro (2026-12-01, la auditoria DF104): en un .i3d y en la cabecera de un .mi3d;
+        // sin el, null
+        {
+            double[,] G = { { 1 , 0 , 0 , 10.5 } , { 0 , 0 , -1 , -2 } , { 0 , 1 , 0 , 3.25 } , { 0 , 0 , 0 , 1 } };
+            bool Eq( double[,]? m ) => m is not null && Enumerable.Range( 0 , 16 ).All( q => m[q / 4 , q % 4] == G[q / 4 , q % 4] );
+            using( var f = I3DFile.Open( Path.Combine( specialDir , "reg.i3d" ) ) )
+            {
+                Ok( f.RegistrationTarget == "atlas \"MNI\" 2009c" , $"registration: target '{f.RegistrationTarget}'" );
+                Ok( Eq( f.RegistrationTransformation ) , "registration: transformation" );
+            }
+            using( var f = I3DFile.Open( Path.Combine( specialDir , "utf8.i3d" ) ) )
+                Ok( f.RegistrationTarget is null && f.RegistrationTransformation is null , "registration: absent -> null" );
+            using( var c = MI3DFile.Open( Path.Combine( specialDir , "reg.mi3d" ) ) )
+            {
+                Ok( c.RegistrationTarget == "atlas \"MNI\" 2009c" && Eq( c.RegistrationTransformation ) , "registration: the container's" );
+                using var m = c.Member( 1 );
+                Ok( m!.RegistrationTarget is null , "registration: the member has none of its own" );
+            }
+            using( var c = MI3DFile.Open( Path.Combine( specialDir , "container.mi3d" ) ) )
+                Ok( c.RegistrationTarget is null && c.RegistrationTransformation is null , "registration: a container without it -> null" );
         }
 
         Console.WriteLine( $"{nok} checks ok, {nbad} failed" );

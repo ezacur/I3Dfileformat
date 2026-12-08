@@ -16,7 +16,7 @@
 # y en .i3d: las tres codificaciones en un volumen, el signo, frames a:b, una
 # $VARIABLE$ que se sobrescribe al abrir, una ruta con '\' y una carpeta "año".
 # Todo en un directorio temporal que se borra al terminar.
-import sys, os, tempfile, shutil, zlib
+import sys, os, re, tempfile, shutil, zlib
 import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import i3d_ctypes
@@ -130,8 +130,18 @@ try:
       ('$ in a variable value', 'dvar.i3d', grids(1) + ['$FX$ = "C$x"', 'data = <dicom uint16 "$FX$/native12.dcm">'], as_i3d(u12, '<u2'), None),
       # unas { } dentro de la ruta no son un {shape}
       ('braces in a path', 'brace.i3d', grids(1) + ['data = <dicom uint16 "{6 5}/native12.dcm">'], as_i3d(u12, '<u2'), None),
+      # SPEC 4 (2026-11-30, la auditoria FM118 / DF127): fuera de $DICOMDIR$, outsidePath
+      ('outside: no $DICOMDIR$', 'out1.i3d', grids(1) + ['data = <dicom uint16 "fx/native12.dcm">'], 'outsidePath', 'raw'),
+      ('outside: ..', os.path.join('fx', 'out2.i3d'), grids(1) + ['$DICOMDIR$ = "."', 'data = <dicom uint16 "$DICOMDIR$/../año/native12.dcm">'], 'outsidePath', 'raw'),
+      ('DICOMDIR given at open', 'given.i3d', grids(1) + ['$DICOMDIR$ = "nowhere"', 'data = <dicom uint16 "$DICOMDIR$/native12.dcm">'],
+          as_i3d(u12, '<u2'), {'DICOMDIR': os.path.join(d, 'fx')}),
     ]
     for name, rel, lines, exp, var in CASES:
+        # desde 2026-11-30 un <dicom> es "$DICOMDIR$/<relativa>" (SPEC 4): las rutas de los casos
+        # de antes, relativas al .i3d, van bajo $DICOMDIR$ = "." (la carpeta del .i3d)
+        if var == 'raw': var = None
+        elif not any(l.startswith('$DICOMDIR$') for l in lines):
+            lines = [re.sub(r'(<dicom \w+ ")', r'\1$DICOMDIR$/', l) for l in lines] + ['$DICOMDIR$ = "."']
         p = os.path.join(d, rel); i3d(p, lines)
         res = {}
         for who in ('cpp', 'py'):

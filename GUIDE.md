@@ -11,7 +11,7 @@ This guide explains what the format is, what it is good for, and how to use it f
 An `.i3d` file is a **text header** followed by a **binary section** (values illustrative):
 
 ```
-I3D  # 021.SA cine rest (SA)  [ 256 x 208 x 12 x 25 x 1 ]
+I3D01  # 021.SA cine rest (SA)  [ 256 x 208 x 12 x 25 x 1 ]
 X[256] = 0.0 : 1.40625 : 358.59375
 Y[208] = 0.0 : 1.40625 : 291.09375
 Z[12] = 0.0 : 8.0 : 88.0
@@ -20,19 +20,23 @@ transform = 0.6113   -0.3010   -0.7319   -71.71
             0.7854    0.3098    0.5358  -201.45
             0.0654   -0.9019    0.4270   156.23
 # rot 128.5 deg about [-0.86 -0.48 0.18]
-header = <hidden @0:1186>  # the rest of the header
-data(:,:,:,1)    = <jpegls uint16 @1216:1015383 crc 3f9c0a12>
-data(:,:,:,2:25) = <jpegls uint16 @1015384:24521130 crc 77a1e4c0>
-thumbnail = <png uint8 {136 132 1 25} @24521131:24680412 crc 0b8de131>
+header = <folded @0:1186>  # the rest of the header
+data(:,:,:,1)    = <jpegls uint16 @1216:1015383 crc0 5d1e07a9 crc 3f9c0a12>
+data(:,:,:,2:25) = <jpegls uint16 @1015384:24521130 crc0 a0c3e2f1 crc 77a1e4c0>
+thumbnail = <png uint8 {136 132 1 25} @24521131:24680412 crc0 11f0a6b2 crc 0b8de131>
 
 info.StudyDescription = "Cardiac MR"
 info.SeriesDescription = "SA cine rest"
 ...
 ---
-<binary: the hidden block, the data blocks, the thumbnail>
+<binary: the folded block, the data blocks, the thumbnail>
 ```
 
-You can open it in a text editor and read it. The first line is the magic `I3D` (a program recognises the format by its first four bytes) with an optional comment; the header ends at the line `---`.
+You can open it in a text editor and read it. The first line is the magic `I3D01` — `I3D` and the version `01` (a program recognises the format by its first bytes; files written before 2026-11-30 start with a bare `I3D`, and still read) — with an optional comment; the header ends at the line `---`.
+
+**If you edit a header by hand, save it as UTF-8** (without BOM): the header is UTF-8 text, and a file saved in another encoding (Windows' ANSI / Latin-1, which many editors still use by default, or UTF-16) is refused (`badHeader`) as soon as it holds a non-ASCII character such as an accent. In Notepad: *Save as → Encoding: UTF-8*; in Notepad++: *Encoding → UTF-8*; in VS Code the default is UTF-8 (status bar). Keep the line endings (LF; CRLF is also accepted), do not add tabs or other control characters inside the quoted texts, and do not touch the binary section after `---` (2026-11-30, the audit DF101).
+
+**The last line of the header, `headercrc = 1f0c9a7e`, is its checksum** (since 2026-11-30, the audit FM115): the CRC-32 of the header without blanks outside quotes, comments and empty lines, so a comment, a blank line, re-aligning or CRLF do not change it, and a changed value does. If you change a value by hand, the readers still read the file but WARN that the header does not match its `headercrc` (`read_I3D:headerCRC`), and `i3dtool verify` fails: after a deliberate edit, run **`i3dtool reseal FILE`** (it rewrites only the header with a new `headercrc`), or delete the line. A file without it reads as always ([SPEC 2](SPEC.md#the-header-checksum-headercrc-decided-2026-11-30)).
 
 ---
 
@@ -42,16 +46,17 @@ You can open it in a text editor and read it. The first line is the magic `I3D` 
 |---|---|---|
 | **Layout** | a UTF-8 text header up to `---`, then a binary section. **Every offset is relative to the start of the binary section**, so the header can be edited by hand — fix a string, add a comment — without breaking anything. | [1](SPEC.md#1-file-layout) |
 | **Grids `X Y Z T`** | the coordinates of each axis, strictly increasing; their lengths *are* the size of the volume. A uniform grid is written as a range `a : s : b` with an exact, bit-for-bit definition; a non-uniform one as the list of its values. | [3.1](SPEC.md#31-grids-x-y-z-t-all-four-required) |
-| **`transform`** | a general 4×4 affine (rotation, scale, shear, reflection): `world = A · [X(i); Y(j); Z(k); 1]`. From DICOM, the world is the patient frame (LPS) in mm. | [3.2](SPEC.md#32-transform) |
-| **`data`** | the array `data(i,j,k,t,c…)`, assigned in **rectangular blocks**, each with its own encoding: `jpegls` (lossless, for 8/16-bit integers), `zlib` (any type), `raw`, `dicom` (a reference to a `.dcm` file — the pixels stay in the DICOM) or `missing` (a part that could not be read). Ten types: `int8 … uint64, single, double`. | [4](SPEC.md#4-descriptors), [5](SPEC.md#5-data) |
-| **`crc`** | the CRC-32 of each block's decoded bytes: a damaged block is detected, not read as wrong pixels. | [4](SPEC.md#4-descriptors) |
-| **`thumbnail`** | one small preview image (grey or RGB, one frame per instant), stored as a PNG. | [7](SPEC.md#7-thumbnail-and-info) |
-| **`info.*`** | the metadata: numbers or text, one key per DICOM attribute (`info.SeriesDescription`…), plus per-plane lists `info.series.*` and `info.planes.*`. | [7](SPEC.md#7-thumbnail-and-info) |
+| **`transform`** | a general 4×4 affine (rotation, scale, shear, reflection): `world = A · [X(i); Y(j); Z(k); 1]`. **X, Y, Z and the translation are in millimetres**; from DICOM, the world is the patient frame (LPS). | [3.2](SPEC.md#32-transform) |
+| **`registration.*`** | optional (since 2026-12-01): `registration.target`, a text saying what the image was co-registered to (another study of the same patient, an atlas…), and `registration.transformation`, the affine that takes this image there, written like `transform`. Also in the header of a `.mi3d`: `world_target = Reg_mi3d · Reg_i3d · A · [X; Y; Z; 1]`. Readers expose them and do not apply them; absent, the transformation is the identity. The anonymizer does not touch the target: it is your text, remove it yourself if it can name the patient. | [3.3](SPEC.md#33-registration-decided-2026-12-01) |
+| **`data`** | the array `data(i,j,k,t,c…)`, assigned in **rectangular blocks**, each with its own encoding: `jpegls` (lossless, for 8/16-bit integers), `zlib` (any type), `raw`, `dicom` (a reference to a `.dcm` file under `$DICOMDIR$` — the pixels stay in the DICOM) or `missing` (a part that could not be read). Eleven types: `int8 … uint64, single, double, logical`. **data holds the raw stored values**: no rescale is ever applied (RescaleSlope / RescaleIntercept are kept in `info.*` when they were read). | [4](SPEC.md#4-descriptors), [5](SPEC.md#5-data) |
+| **`crc`, `crc0`** | the CRC-32 of each block's decoded bytes: a damaged block is detected, not read as wrong pixels; and `crc0`, of its bytes as they are in the file, to check a copy without decoding. | [4](SPEC.md#4-descriptors) |
+| **`thumbnail`** | one small preview image (grey or RGB, one frame per instant, at most 50 frames), stored as a PNG. | [7](SPEC.md#7-thumbnail-and-info) |
+| **`info.*`** | the metadata: numbers or text, one key per DICOM attribute (`info.SeriesDescription`…), plus per-plane lists `info.series.*` and `info.planes.*`. Numbers are read as doubles (DICOM's integers fit exactly) and may be `nan`, `inf`, `-inf`. In a per-plane list of numbers a plane with no value is `nan` (since 2026-12-02; `""` in a list of texts). A `$` in a text is written `$$` by the writer itself (since 2026-12-01; give the text as it is); a text with `$VARIABLES$` goes through `i3d_add_info_template`. | [7](SPEC.md#7-thumbnail-and-info) |
 | **`$VARIABLES$`** | named strings, e.g. `$DICOMDIR$`, used in paths; a reader can override them when opening, so the referenced DICOM files can move without editing the `.i3d`. | [2](SPEC.md#2-header-grammar) |
-| **hidden part, I3Db** | the less relevant lines of the header, or the whole header, stored compressed and obfuscated so that the casual reader does not see them. **It is not protection**: the SPEC says exactly how to undo it. | [1.1](SPEC.md#11-the-hidden-variant-i3db), [1.2](SPEC.md#12-a-hidden-part-of-the-header-decided-2026-10-23) |
+| **folded part (`<folded>`, formerly `<hidden>`), I3Db** | some lines of the header, or the whole header, stored compressed and obfuscated: **not visible at a glance — and nothing more. It is not protection and it is not anonymization**: anyone who reads the SPEC gets it back in a millisecond, and `i3dtool dump` prints it. To take identifiers out of a file, remove them (`i3dtool anonymize` with a profile that says `remove`). | [1.1](SPEC.md#11-the-hidden-variant-i3db), [1.2](SPEC.md#12-a-hidden-part-of-the-header-folded-decided-2026-10-23) |
 | **canonical form** | readers accept files written by hand or by other tools; the writer produces **one** way of writing each thing — the same input gives the same bytes. | [9](SPEC.md#9-the-canonical-form-what-a-writer-must-produce) |
 
-What it does **not** define (yet): the units and the meaning of `T` (today, from DICOM, `T` holds instant indices `0:nt-1`), and anything beyond one stack per file — that is what `.mi3d` is for.
+What it does **not** define: the meaning of `T`. It is an array of finite, increasing numbers, and what they mean (instant indices, milliseconds, heartbeats…) is for the application that reads the file (from DICOM, `write_I3D` writes the TriggerTime in ms when every plane has one, otherwise the instant indices `0:nt-1`). And anything beyond one stack per file — that is what `.mi3d` is for.
 
 ### 2.1 The container `.mi3d`
 
@@ -87,7 +92,7 @@ info.StudyDescription = "Cardiac MR"
 
 - **Readable and editable.** The header is text: `type`, `less`, a text editor or a diff show what is in the file. Dropping a damaged block is changing its line to `<missing>`.
 - **Exact geometry.** The grids are exact (no rounding of the slice positions, non-uniform grids allowed), and the affine is general. What DICOM says about where each voxel is, is what the file says.
-- **Lossless and compact.** 8/16-bit images go to JPEG-LS: 1.2–1.8× smaller than zlib and 5–16× faster to write, measured on real series (`bench/`). Nothing is lost: what you read is bit for bit what was written.
+- **Lossless and compact.** 8/16-bit images go to JPEG-LS: 1.2–1.8× smaller than zlib and 5–16× faster to write, measured on real series (`bench/`); a block JPEG-LS cannot take (noise of the full 16 bits) goes to zlib instead (since 2026-12-01). Nothing is lost: what you read is bit for bit what was written.
 - **Fast partial reads.** The first instant of a cine is its own block, so a viewer that only needs a preview reads one block; the thumbnail is there without decoding anything.
 - **Lazy files.** A block can point to the original `.dcm` instead of copying its pixels, with the folder in a variable you can change when opening.
 - **Robust.** Every block carries a CRC; every error has a short identifier (`badHeader`, `badCRC`, `coverage`…) that is the same in every language.
@@ -101,27 +106,33 @@ info.StudyDescription = "Cardiac MR"
 
 ### 4.1 Command line
 
-Every utility is in **`dist\`**, built by `build_dist.bat` (section 6): `convert_to_MI3D.exe`, `i3dtool.exe`, `i3dinfo.exe`, `I3DExplorer.exe`, `I3DAnonymizer.exe`, `I3DShell\` (Explorer thumbnails and preview) and `profiles\`. Their manual, with real examples and screenshots, is [`docs/UTILIDADES.html`](docs/UTILIDADES.html) (a copy goes to `dist\`).
+Every utility is in **`dist\`**, built by `build_dist.bat` (section 6): `convert_to_MI3D.exe` (and `convert_to_MI3D.manifest.txt`: what it carries of mTools), `i3dtool.exe`, `i3dinfo.exe`, `I3DExplorer.exe`, `I3DAnonymizer.exe`, `MI3DEditor.exe`, `I3DShell\` (Explorer thumbnails and preview) and `profiles\`. Their manual, with real examples and screenshots, is [`docs/UTILIDADES.html`](docs/UTILIDADES.html) (a copy goes to `dist\`).
 
-**`convert_to_MI3D.exe`** (`dist/`, built with `matlab/build_convert.m`) turns a folder of DICOM files into one `.mi3d` per patient and study:
+**`convert_to_MI3D.exe`** (`dist/`, built with `matlab/build_convert.m`) turns a folder of DICOM files (or a `.dcmz` or `.zip` of them) into one `.mi3d` per person and study:
 
 ```
-convert_to_MI3D.exe <folder> [outdir] [-t1|-t01] [-info] [-threads N] [-droprepeated] [-exclude NAME ...] [-overwrite] [-safe]
+convert_to_MI3D.exe <folder|x.dcmz|x.zip> [outdir] [-t1|-t01] [-info] [-threads N] [-droprepeated]
+                    [-orientationthreshold V] [-alignedthreshold V] [-exclude NAME ...] [-safe] [-report FILE] [--]
+convert_to_MI3D.exe -h | -version
 ```
 
 | option | |
 |---|---|
-| `outdir` | where the `.mi3d` go (default: the folder itself) |
+| `outdir` | where the `.mi3d` go (default: the current folder) |
 | `-t1` | only the first instant of each stack; the thumbnail stays animated |
 | `-t01` | only the first instant, and a thumbnail of that instant |
 | `-info` | read the whole DICOM header of every file (`dicominfo`; slower) |
-| `-threads N` | reading threads (default 12) |
+| `-threads N` | reading threads, 1 to 8 (default 8, or the cores if fewer); more is an error. Measured: headers gain nothing from threads, uncompressed pixels up to ×1.4, compressed (JPEG lossless) up to ×3.8 with 8; past 8 nothing is gained |
 | `-droprepeated` | of two files with the same SOPInstanceUID (a copy of the study in another folder), drop the second |
-| `-exclude NAME` | skip every folder with that name, at any depth; repeatable |
-| `-overwrite` | rewrite a study already in `outdir` (by default it is skipped) |
-| `-safe` | run the DICOM readers that can crash MATLAB in a child MATLAB (needs MATLAB installed) |
+| `-orientationthreshold V` | the `ORIENTATIONTHREShold` of `DICOMstackCollect`: the largest difference between a component of a file's ImageOrientationPatient and that of the first file of its series for both to go in the same stack. Default 1e-7 (the library's): an IOP rounded differently in the 6th decimal (0.866025 / 0.866026) already splits the series into interleaved stacks, each with twice the spacing, and the REPORT does not say so. **Raising it is up to you**; the proposal is `1e-4` (about 0.006°: what `join` already uses to put two stacks together, 100 times that rounding, and far below the difference between two real acquisitions) (2026-12-01, the audit LB119) |
+| `-alignedthreshold V` | the `ALIGNEDTHREShold` of `DICOMstackCollect` (mm, default 1e-3): one of the terms of the in-plane tolerance. Both: a finite number, 0 or greater (0 is valid, as in the library: the orientation must then be identical), else exit code 2 before anything is read; `DICOMstackCollect` also uses them in merge/join when given. In MATLAB, `'OrientationThreshold', v` and `'AlignedThreshold', v` |
+| `-exclude NAME` | skip every folder with that name, at any depth **inside** the folder (the path up to it does not count); repeatable; an empty name excludes nothing |
+| `-safe` | run the DICOM readers that can crash MATLAB in a child MATLAB (needs MATLAB installed). Without it, if MATLAB crashes, the `.exe` says so and asks for `-safe` (exit code 4) |
+| `-report FILE` | the whole REPORT (study, what, reason; tab-separated, UTF-8) to FILE |
+| `--` | the end of the options: a folder that starts with `-` goes after it |
+| `-h`, `-version` | the options; what the executable was built from (date, MATLAB, commit, the manifest). Alone: with anything else, exit code 2 |
 
-It works **study by study**: all headers are read once, grouped by `StudyInstanceUID`, and each study is collected and written as soon as it is complete, with one line of progress. A study that fails does not stop the others, and a study already in `outdir` (a `.mi3d` with its `StudyInstanceUID`) is skipped, so a run can be repeated or resumed after an interruption without making copies. Files are named `<Person>.<StudyDescription>.mi3d` (`unknownPerson`, `unknownStudy_<date>` when missing). Exit code: 0 all written, 1 some study failed, 2 an error (arguments, folder). It needs the **MATLAB Runtime R2022a (9.12)**, free, on machines without MATLAB.
+It works **study by study**: all headers are read once, grouped by person (`PatientID` and `PersonHash`) and `StudyInstanceUID` (`MissingStudyInstanceUID` for a readable file without one), and each group is collected and written as soon as it is complete, with one line of progress. A study that fails does not stop the others. Files are named `<Person>.<StudyDescription>.mi3d` (`unknownPerson`, `unknownStudy_<date>` when missing). **Nothing is skipped or overwritten**: when that name exists, the file goes to `<name>_.mi3d`, then `<name>__.mi3d`, and so on. Each `.mi3d` is created **empty (0 bytes) when its study starts**, atomically, so two conversions into the same `outdir` do not take the same name; it is removed if the study gives nothing to write. On NTFS it is kept **open** while its study is converted, shared only for deleting, so no other program (an antivirus, a viewer) can open it and leave it behind (since 2026-12-02, the audit MI110; elsewhere, FAT or a network folder, it is closed at once, as before, and a reserve another program had open is said in the REPORT, `reserve`). Without `-safe`, the `.exe` runs the conversion in a child process of itself: if MATLAB crashes (a DICOM reader on a damaged file), it says in which study, removes that study's empty file and the temporary files of the dead child (`pid<PID>_*` in the shared sandbox of the MATLAB Runtime; before 2026-12-01 they piled up and, with nine, no conversion of that user could read a header: the audit MI104, MI114) and asks for `-safe`. That costs a second start of the MATLAB Runtime. Killing the `.exe` stops the conversion: a guardian process kills the child, and the child itself watches its parent every 0.2 s (since 2026-12-02, the audit MI102) and, when it is gone, removes its empty reserves, its `.part` files and its progress file and exits; it is not instantaneous (0.2 s, or the length of the read or write in progress). A stack with a slice that was not read whole (a truncated or missing PixelData) is **not** written, and the other stacks of its study are; that study, like one with an `info.*` that could not be written, counts as incomplete. With several instants, `T` is the TriggerTime of each one (ms), and `planes.TriggerTime` that of every plane. Exit code: 0 all written, 1 some study not written or incomplete, 2 an error (arguments, folder; `-overwrite`, which no longer exists, too), 3 nothing converted (no `.mi3d` written), 4 MATLAB crashed (run it again with `-safe`). What was not converted goes to stderr at the end, grouped by reason. Every call takes about 5 s to start (the MATLAB Runtime), `-h` too. It needs the **MATLAB Runtime R2022a (9.12)**, free, on machines without MATLAB.
 
 **`i3dinfo.exe`** (`dist/`, with `i3d.dll`) shows what the library understands of a file:
 
@@ -140,14 +151,15 @@ i3dtool remove    F.mi3d N [N ...] [--compact]        take members out (they bec
 i3dtool compact   F.mi3d [--renumber]                 drop unreferenced bytes (and, with --renumber, the holes)
 i3dtool extract   F.mi3d [N ...] [--outdir D]         members to separate .i3d (byte for byte the member)
 i3dtool dump      F [--member N] [--no-hidden]        the header as text, and its hidden part (of a .mi3d: the container and every member)
-i3dtool verify    F|DIR [...]                         read everything: data, thumbnail, every crc
+i3dtool verify    F|DIR [...]                         read everything: data, thumbnail, every crc, the headercrc
+i3dtool reseal    F|DIR [...]                         redo the headercrc of a header edited by hand (only the header is rewritten)
 i3dtool rewrite   F.i3d (--i3db | --text) [-o OUT]    the whole header obfuscated (I3Db) or as text
-i3dtool anonymize -p PROFILE F|DIR [...] (-o OUT | --outdir D | --in-place | --dry-run) [-v]
+i3dtool anonymize -p PROFILE F|DIR [...] (-o OUT | --outdir D [--overwrite] | --in-place | --dry-run) [-v]
 i3dtool audit     -p PROFILE F|DIR [...] [--tsv]      what is visible that the profile would hide; file names with the PatientID
 i3dtool profile   [e11]                               print the built-in profile
 ```
 
-**Anonymizing** moves each `info.*` to the visible part, to the hidden part ([SPEC 1.2](SPEC.md#12-a-hidden-part-of-the-header-decided-2026-10-23)) or out of the file, as a **profile** says, and leaves everything else as it was: grids, transform, data and thumbnail are copied byte for byte (only their `@a:b` move, by what the hidden block changes). The result is written next to the destination, read back and compared with the original (same data, same `info.*` but the removed ones) before it replaces the destination. Of a `.mi3d`, every member, keeping numbers, holes and tags; the container's summary is rebuilt. A profile is a text file, one rule per line, and **the first rule that matches wins** (no match: the key stays where it is):
+**Anonymizing** moves each `info.*` to the visible part, to the hidden part ([SPEC 1.2](SPEC.md#12-a-hidden-part-of-the-header-folded-decided-2026-10-23)) or out of the file, as a **profile** says, and leaves everything else as it was: grids, transform, data and thumbnail are copied byte for byte (only their `@a:b` move, by what the hidden block changes). With `--outdir D` each file goes to `D` **with its path inside the folder given** (`in\study1\001.i3d` → `D\study1\001.i3d`; a file given by itself, with its name), and **nothing is written** (exit code 1) if two inputs would go to the same name or a name in `D` already exists and is not the input itself: no file is lost or replaced silently (decided 2026-12-01, the audit FM104; `I3DAnonymizer` does the same). With `--overwrite`, a name that already exists in `D` is replaced (written to a temporary file and renamed, like every write); two inputs that would go to the same name are still exit code 1 with nothing written. The result is written next to the destination, read back and compared with the original (same data, same `info.*` but the removed ones) before it replaces the destination. Of a `.mi3d`, every member, keeping numbers, holes and tags; the container's summary is rebuilt. A profile is a text file, one rule per line, and **the first rule that matches wins** (no match: the key stays where it is):
 
 ```
 # ACTION   PATTERN                 the key without 'info.'
@@ -160,7 +172,7 @@ notes      remove                   (.mi3d) drop the notes of the container: ser
 keep       *
 ```
 
-A variable is always in the hidden part, and cannot be removed while a `<dicom>` or a text uses it (`inUse`). `e11` is `profiles/dicom_e11.profile`: every attribute of DICOM PS3.15 Table E.1-1 (Basic Application Level Confidentiality Profile), plus what `write_I3D` adds that carries identifiers or dates (`involvedSeries`, `series.SeriesInstanceUID`, `planes.*`, `x*Datenum`, `xPerson*`), to the hidden part. Change `hidden` to `remove` where they must not be in the file at all. **The hidden part is not protection**: it keeps the casual reader away; the file name, which `convert_to_MI3D` makes from the patient, is not touched (`audit` reports it). MEASURED: `tests/check_anonymize.py` (the Python reference reader: same data bit for bit, same `info.*`, each in the part the profile says, a second pass gives the same bytes, I3Db and files without a hidden part).
+A variable is always in the hidden part, and cannot be removed while a `<dicom>` or a text uses it (`inUse`). `e11` is `profiles/dicom_e11.profile`: every attribute of DICOM PS3.15 Table E.1-1 (Basic Application Level Confidentiality Profile), plus what `write_I3D` adds that carries identifiers or dates (`involvedSeries`, `series.SeriesInstanceUID`, `planes.*`, `x*Datenum`, `xPerson*`), to the hidden part, **except `SeriesDescription` and `StudyDescription`, which this project does not anonymize** (decided 2026-11-30, the audit FM101: `e11` keeps them where they are; they also go, as they are, in the comment of the first line of each `.i3d`, `NNN.description (plane)`, and in the tags of a `.mi3d`). Change `hidden` to `remove` where they must not be in the file at all. When a profile does hide or remove an `info.*` whose text is in the comment of the first line, that comment goes too, and so does the tag of the member in a `.mi3d` (its `i3d(n)` line and its separators). The bytes of an old hidden block that was not the first of the binary are zeroed in the result (the audit FM111). **The hidden part is not protection**: it keeps the casual reader away; the file name, which `convert_to_MI3D` makes from the patient, is not touched (`audit` reports it). MEASURED: `tests/check_anonymize.py` (the Python reference reader: same data bit for bit, same `info.*`, each in the part the profile says, a second pass gives the same bytes, I3Db and files without a hidden part).
 
 **`I3DAnonymizer.exe`** (`csharp/I3DAnonymizer`) is the same with a window: drop `.i3d` / `.mi3d` files or folders, and a table shows every attribute — where it is now (visible, hidden, or visible in some stacks), in how many stacks, its values, what the E.1-1 profile would do — with an action per row (keep, visible, hidden, remove; several rows at once with the keys K V H R). *Apply E.1-1 profile*, *Hide all visible*, load and save a profile, *Preview header* (the header of the result, and its hidden part) and the output file name or folder. With arguments it runs without a window, for batches:
 
@@ -185,6 +197,12 @@ write_I3D( R , 'copy.i3d' )                   % an R rewrites the same bytes
 write_MI3D( DS(1:10) , 'estudio.mi3d' )       % or { R1 , R2 } , or { I1 , I2 }, without temporary files
 Rs = read_MI3D( 'estudio.mi3d' );             % a cell, one R per member ([] for a hole)
 [ Rs , tags ] = read_MI3D( 'estudio.mi3d' , 'Data' , 'none' );
+
+% the registration (optional; SPEC 3.3): R.registration.target / .transformation (4x4)
+R.registration = struct( 'target' , 'study of 2026-11-30' , 'transformation' , G );
+write_I3D( R , 'registered.i3d' )
+write_MI3D( { R1 , R2 } , 'estudio.mi3d' , 'Registration' , struct( 'target' , 'atlas' ) )   % the container's
+[ Rs , tags , registration ] = read_MI3D( 'estudio.mi3d' );   % the container's, [] without it
 
 % a whole folder of DICOM
 [ files , failed , report ] = convert_to_MI3D( 'D:\DICOMS\patient' , 'E:\out' , 't01' , 'DropRepeated' , 'Exclude' , { 'tmp' } );
@@ -264,7 +282,10 @@ i3d_writer *w = i3d_new();
 int64_t dims[4] = { 256 , 256 , 12 , 30 };
 i3d_set_data( w , pixels , "int16" , 4 , dims );           /* copies the data */
 i3d_set_Xgrid( w , x , 256 );   /* ... Y, Z, T; without them, 0 : 1 : n-1 */
-i3d_add_info_text( w , "SeriesDescription" , "cine" , 1 , NULL );
+i3d_add_info_text( w , "SeriesDescription" , "cine" , 1 , NULL );   /* as it is: a '$' is doubled for you */
+i3d_set_variable( w , "DICOMDIR" , "D:/dicom" );
+i3d_add_info_template( w , "Source" , "$DICOMDIR$/a.dcm" , 1 , NULL ); /* a text WITH variables */
+i3d_set_registration_target( w , "study 2" );                   /* optional, SPEC 3.3 */
 if( i3d_write( w , "serie.i3d" ) ) puts( i3d_wlast_error( w ) );
 i3d_free( w );
 ```
@@ -470,14 +491,14 @@ f = c.member(2, variables={'DICOMDIR': 'E:/dicoms'})
 
 `matlab/` holds ready-made `i3d.dll` and `mi3d.dll`, so MATLAB works from a fresh clone. Everything else is built from the sources (`cpp/build/`, `preview/build/` and `dist/` are not in git).
 
-**`build_dist.bat`** builds every utility and puts them together in `dist\` (`build_dist matlab` also rebuilds `convert_to_MI3D.exe`): it runs `cpp\build.bat` and `preview\build.bat`, publishes `I3DExplorer` and `I3DAnonymizer` as one `.exe` each (framework-dependent: they need the .NET 8 Desktop Runtime), and copies `i3dtool.exe`, `i3dinfo.exe`, the DLLs, `profiles\`, `I3DShell\` (with `Install.cmd` / `Uninstall.cmd`) and `docs\UTILIDADES.html`. It takes `dotnet` from the PATH or from `DOTNET`, and MATLAB from `I3D_MATLAB`. The parts, one by one:
+**`build_dist.bat`** builds every utility and puts them together in `dist\` (`build_dist matlab` also rebuilds `convert_to_MI3D.exe`; `build_dist matlab scratch` if it has to carry working copies of `libraries\scratch\`, which `build_convert` otherwise refuses; `build_dist check` only checks): it runs `cpp\build.bat` and `preview\build.bat`, publishes `I3DExplorer`, `I3DAnonymizer` and `MI3DEditor` as one `.exe` each (framework-dependent: they need the .NET 8 Desktop Runtime), and copies `i3dtool.exe`, `i3dinfo.exe`, the DLLs, `profiles\`, `I3DShell\` (with `Install.cmd` / `Uninstall.cmd`) and `docs\UTILIDADES.html`. It takes `dotnet` from the PATH or from `DOTNET`, and MATLAB from `I3D_MATLAB`. At the end it always runs `build_dist_check.ps1`: every copied file identical (SHA-256) to its source; `cpp\build`, `preview\build` and the .NET executables not older than their sources; `convert_to_MI3D.exe` not older than `matlab\`, and the mTools files of its manifest unchanged. If anything does not match it lists it and exits with 1. The parts, one by one:
 
 | what | how |
 |---|---|
 | DCMTK (once) | `cpp\build_dcmtk.bat`: the subset in `third_party/dcmtk-3.7.0`, static, into `cpp\build\dcmtk-install` (CMake; edit its path at the top of the script) |
 | `i3d.dll`, `mi3d.dll`, `i3dinfo.exe`, `i3dtool.exe` | `cpp\build.bat` (MSVC 2022, found with `vswhere`), into `cpp\build\` (and `profiles\` next to `i3dtool.exe`); it also copies the DLLs to `matlab\` and regenerates their prototypes with the `matlab` of the PATH, or the one in `I3D_MATLAB` (`set I3D_MATLAB=C:\...\MATLAB2022a\bin\matlab.exe`). zlib, CharLS and lodepng are bundled in `third_party/` |
 | the DLLs for MATLAB | `buildI3Dlibrary` in MATLAB: unloads, rebuilds, copies the DLLs and regenerates `i3d_proto.m` / `mi3d_proto.m` |
-| `convert_to_MI3D.exe` | `build_convert` in MATLAB (MATLAB Compiler; DICOMstackCollect on the path): `dist\convert_to_MI3D.exe` |
+| `convert_to_MI3D.exe` | `build_convert` in MATLAB (MATLAB Compiler; DICOMstackCollect on the path, or the sibling repository `..\DICOMstack`, which it adds with its `DICOMstack_path`): `dist\convert_to_MI3D.exe` and `dist\convert_to_MI3D.manifest.txt` (SHA-256, size, date and path of every file outside MATLAB it carries; also inside the `.exe`, for `-version`). It refuses working copies of `libraries\scratch\` unless called with `'Scratch', true`, and fails if a file changes while it compiles |
 | C# | `dotnet build csharp\I3D` (and `csharp\I3DExplorer`, `csharp\I3DAnonymizer`) |
 | `I3DShell.dll` | `preview\build.bat` (after `cpp\build.bat`), into `preview\build\`; `preview\Install.cmd` installs it from there, `dist\I3DShell\Install.cmd` from its own folder |
 

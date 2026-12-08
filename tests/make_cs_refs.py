@@ -15,7 +15,9 @@
 # Y en <dir de especiales>, los ficheros de las pruebas especificas: utf8.i3d,
 # hidden.i3d (I3Db, por i3d_rewrite), png.i3d, vars.i3d (una ruta $DICOMDIR$ que
 # no existe), invalid_coverage.i3d, invalid_rawlen.i3d; y container.mi3d (tres
-# de las referencias y un hueco, por mi3d_write_files) con container.json.
+# de las referencias y un hueco, por mi3d_write_files) con container.json. Y (2026-12-01, la
+# auditoria DF104) reg.i3d y reg.mi3d: registration.target / registration.transformation, en
+# el .i3d y en la cabecera del contenedor (escritos a mano, con la forma de transform).
 import sys, os, glob, json
 import ctypes as C
 import numpy as np
@@ -64,6 +66,13 @@ L = i3d_ctypes._lib()
 L.i3d_rewrite.argtypes = [C.c_char_p, C.c_char_p, C.c_int]
 if L.i3d_rewrite(os.path.join(special, 'utf8.i3d').encode(), os.path.join(special, 'hidden.i3d').encode(), 1):
     raise SystemExit('i3d_rewrite failed')
+# la headercrc (FM115): sealed.i3d, utf8.i3d sellado por i3d_rewrite en texto; crc_bad.i3d, el
+# mismo con una cifra de X cambiada a mano (X = 0.0 7.0): se lee igual, y avisa
+if L.i3d_rewrite(os.path.join(special, 'utf8.i3d').encode(), os.path.join(special, 'sealed.i3d').encode(), 0):
+    raise SystemExit('i3d_rewrite failed')
+b = open(os.path.join(special, 'sealed.i3d'), 'rb').read()
+assert b.count(b'X = 0.0 1.0') == 1 and b'headercrc = ' in b
+open(os.path.join(special, 'crc_bad.i3d'), 'wb').write(b.replace(b'X = 0.0 1.0', b'X = 0.0 7.0'))
 # un thumbnail PNG {5 4 1 2} = arange(40)*3 en orden columna: UNA imagen gris de
 # 5 x (4*2), los frames uno al lado del otro (SPEC 7)
 TH = (np.arange(40, dtype=np.uint8) * 3).reshape((5, 4, 1, 2), order='F')
@@ -90,4 +99,13 @@ if M.mi3d_write_files(os.path.join(special, 'container.mi3d').encode('utf-8'), l
     raise SystemExit('mi3d_write_files failed: ' + M.mi3d_last_error(None).decode())
 with open(os.path.join(special, 'container.json'), 'w', encoding='utf-8') as o:
     json.dump({'members': [os.path.basename(p)[:-4] if p else None for p in pick]}, o)
+# el corregistro (DF104): en un .i3d, y en la cabecera de un .mi3d (cuyo miembro es utf8.i3d)
+REG = ['registration.target = "atlas \\"MNI\\" 2009c"',
+       'registration.transformation = 1.0   0.0   0.0   10.5',
+       '                              0.0   0.0  -1.0   -2.0',
+       '                              0.0   1.0   0.0    3.25']
+write('reg.i3d', G + REG + ['data(:,:,:,1) = <raw uint16 @0:47>'], d.tobytes())
+u = open(os.path.join(special, 'utf8.i3d'), 'rb').read()
+head = '\n'.join(['MI3D', 'i3d(1) = <i3d @0:%d>' % (len(u) - 1)] + REG + ['---']) + '\n'
+open(os.path.join(special, 'reg.mi3d'), 'wb').write(head.encode('utf-8') + u)
 print(f'{n} references in {refdir}; specials in {special}')

@@ -131,7 +131,7 @@ public sealed class Stack
             Info = f.Info;
             string h = f.Header;
             IsI3Db = f.IsHidden;
-            HasHiddenPart = System.Text.RegularExpressions.Regex.IsMatch(h, @"^header\s*=\s*<hidden", System.Text.RegularExpressions.RegexOptions.Multiline);
+            HasHiddenPart = System.Text.RegularExpressions.Regex.IsMatch(h, @"^header\s*=\s*<(hidden|folded)",System.Text.RegularExpressions.RegexOptions.Multiline);
             foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(h, @"^info\.([^\s(=]+)", System.Text.RegularExpressions.RegexOptions.Multiline))
                 VisibleKeys.Add(m.Groups[1].Value);
         }

@@ -183,7 +183,7 @@ public sealed class MainForm : Form
         }
         else
         {
-            using var d = new FolderBrowserDialog { Description = "Where the anonymized files go (with their names)" };
+            using var d = new FolderBrowserDialog { Description = "Where the anonymized files go (with their names, and their subfolders if they come from several)" };
             if( d.ShowDialog( this ) == DialogResult.OK ) output.Text = d.SelectedPath;
         }
     }
@@ -370,7 +370,19 @@ public sealed class MainForm : Form
         if( list.Count == 0 ) return;
         var dst = output.Text.Trim();
         if( dst.Length == 0 ) { MessageBox.Show( this , "Say where the output goes." , "Anonymize" );  return; }
-        var targets = list.Count == 1 ? new List<string> { dst } : list.Select( f => Path.Combine( dst , Path.GetFileName( f ) ) ).ToList();
+        // varios: cada uno con su ruta dentro de la carpeta comun a todos (los de una sola carpeta, con
+        // su nombre, como antes); y si aun asi dos irian al mismo destino, no se escribe nada (2026-12-01,
+        // la auditoria FM104: con solo el nombre, dos 001.i3d de subcarpetas distintas acababan en uno)
+        List<string> targets;
+        if( list.Count == 1 ) targets = new List<string> { dst };
+        else
+        {
+            var root = Scan.CommonFolder( list );
+            var (t , clashes) = Scan.Targets( list.Select( f => ( f , root is null ? Path.GetFileName( f ) : Path.GetRelativePath( root , Path.GetFullPath( f ) ) ) ).ToList() , dst );
+            var same = clashes.Where( c => c.Contains( " would both go to " ) ).ToList();
+            if( same.Count > 0 ) { MessageBox.Show( this , "Nothing written: two files would go to the same output name.\n\n" + string.Join( "\n" , same.Take( 10 ) ) , "Anonymize" , MessageBoxButtons.OK , MessageBoxIcon.Error );  return; }
+            targets = t;
+        }
         for( int i = 0 ; i < list.Count ; i++ )
             if( string.Equals( Path.GetFullPath( list[i] ) , Path.GetFullPath( targets[i] ) , StringComparison.OrdinalIgnoreCase ) &&
                 MessageBox.Show( this , $"{Path.GetFileName( list[i] )} would be overwritten in place. Go on?" , "Anonymize" , MessageBoxButtons.YesNo , MessageBoxIcon.Warning ) != DialogResult.Yes ) return;
@@ -382,7 +394,7 @@ public sealed class MainForm : Form
         int ok = 0;
         try
         {
-            if( list.Count > 1 ) Directory.CreateDirectory( dst );
+            if( list.Count > 1 ) foreach( var t in targets ) Directory.CreateDirectory( Path.GetDirectoryName( Path.GetFullPath( t ) )! );
             for( int i = 0 ; i < list.Count ; i++ )
             {
                 status.Text = $"Anonymizing {Path.GetFileName( list[i] )} ({i + 1} of {list.Count})…";

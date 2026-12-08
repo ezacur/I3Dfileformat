@@ -8,6 +8,9 @@
 #   I = read_i3d('serie.i3d')
 #   I['X'], I['Y'], I['Z'], I['T']   -> float64, exactos
 #   I['transform']                   -> 4x4
+#   I['registration']                -> (2026-12-01, la auditoria DF104; SPEC 3.3) el corregistro:
+#                                       {'target': str, 'transformation': 4x4}, cada clave solo
+#                                       si esta en el fichero; {} sin ninguna. No se aplica
 #   I['data']                        -> ndarray (i,j,k,t[,c...]), order='F'
 #   I['entries']                     -> todas las entradas, crudas
 #   I['info']                        -> los info.* interpretados, por su nombre sin
@@ -17,14 +20,18 @@
 #   I['info_errors']                 -> los info.* que no se pueden leer (un $ suelto,
 #                                       una variable que no existe): nombre -> motivo
 #
-#   C = read_mi3d('estudio.mi3d')      un contenedor (SPEC 14): C['N'], C['members']
+#   C = read_mi3d('estudio.mi3d')      un contenedor (SPEC 14): C['N'], C['members'],
+#                                       C['registration'] (el del contenedor, como el de arriba)
 #   I = read_mi3d('estudio.mi3d', 2)   su miembro 2, como read_i3d; None si es un hueco
-import re, zlib, sys, os, struct, mmap
+#   I['header_crc']                  -> 1 la cabecera cuadra con su headercrc, 0 no la lleva,
+#                                       -1 NO cuadra: se lee igual, con un warnings.warn (FM115)
+import re, zlib, sys, os, struct, mmap, warnings
 import numpy as np
 
+# logical (2026-11-30, la auditoria DF112): bytes uint8 0/1; I['data'] sale como bool
 TYPES = {'int8': '<i1', 'uint8': '<u1', 'int16': '<i2', 'uint16': '<u2',
          'int32': '<i4', 'uint32': '<u4', 'int64': '<i8', 'uint64': '<u8',
-         'single': '<f4', 'double': '<f8'}
+         'single': '<f4', 'double': '<f8', 'logical': '<u1'}
 
 class I3DError(Exception): pass
 
@@ -81,24 +88,49 @@ def _unhide(h, seed=SEED_I3DB, mult=MULT_I3DB):
     k = (((i * np.uint64(mult) + np.uint64(seed)) % np.uint64(2**32)) >> np.uint64(8)) & np.uint64(0xFF)
     return (~(np.frombuffer(h, np.uint8) ^ k.astype(np.uint8))).astype(np.uint8).tobytes()
 
+CTRL = re.compile('[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
+
 def _utf8(b):
-    # SPEC 1: la cabecera es UTF-8 (las claves, ASCII); una secuencia invalida es error
-    try: return b.decode('utf-8')
+    # SPEC 1: la cabecera es UTF-8 (las claves, ASCII); una secuencia invalida es error.
+    # Y sin caracteres de control salvo tab, LF y CR (2026-11-30, la auditoria FM117 a)
+    try: t = b.decode('utf-8')
     except UnicodeDecodeError as e: raise I3DError('badHeader: the header is not valid UTF-8 (%s)' % e)
+    m = CTRL.search(t)
+    if m: raise I3DError('badHeader: a control character (0x%02X) in the header (SPEC 1)' % ord(m.group()))
+    return t
+
+MAXH = 16 << 20          # lo oculto y lo inflado, como mucho (2026-12-01, DF109; antes 64 MiB, FM109)
+
+def _inflate_header(h, what):
+    # el flujo zlib tiene que ocupar EXACTAMENTE los L bytes; y no inflar a mas de 16 MiB
+    d = zlib.decompressobj()
+    try: text = d.decompress(h, min(MAXH, 1032 * len(h) + 1024) + 1)
+    except zlib.error as e: raise I3DError('badHeader: %s does not inflate (%s)' % (what, e))
+    if len(text) > min(MAXH, 1032 * len(h) + 1024): raise I3DError('badHeader: %s inflates to too much (over 16 MiB, or over 1032 times its size; SPEC 1.1)' % what)
+    if d.unconsumed_tail: raise I3DError('badHeader: %s inflates to too much (over 16 MiB, or over 1032 times its size; SPEC 1.1)' % what)
+    if not d.eof: raise I3DError('badHeader: %s does not inflate (truncated zlib stream)' % what)
+    if d.unused_data: raise I3DError('badHeader: %s has bytes after its zlib stream' % what)
+    return text
 
 def _split_header(raw):
-    # la variante OCULTA (SPEC 1.1): "I3Db" | L (uint64 LE) | cabecera ofuscada | binario
+    # la variante OCULTA (SPEC 1.1): "I3Db01" | L (uint64 LE) | cabecera ofuscada | binario
+    # (desde 2026-11-30, la auditoria DF102); antes "I3Db" | L | ... Un I3Db de antes cuya L
+    # empezara por los bytes '01' se veria como de ahora: si asi no se lee, como el de antes
     if raw[:4] == b'I3Db':
-        L, = struct.unpack('<Q', raw[4:12])
-        if len(raw) < 12 + L: raise I3DError('truncated: the file ends inside the hidden header')
-        # el flujo zlib tiene que ocupar EXACTAMENTE los L bytes
-        d = zlib.decompressobj()
-        # SPEC 1.1: deshacer el XOR y dar la vuelta al flujo
-        try: text = d.decompress(_unhide(raw[12:12 + L])[::-1])
-        except zlib.error as e: raise I3DError('badHeader: the hidden header does not inflate (%s)' % e)
-        if not d.eof: raise I3DError('the hidden header does not inflate (truncated zlib stream)')
-        if d.unused_data: raise I3DError('the hidden header has bytes after its zlib stream')
-        return _utf8(text).replace('\r\n', '\n'), 12 + L
+        def attempt(pre):
+            if len(raw) < pre + 8: raise I3DError('badHeader: truncated I3Db preamble')
+            L, = struct.unpack('<Q', raw[pre:pre + 8])
+            if len(raw) < pre + 8 + L: raise I3DError('truncated: the file ends inside the hidden header')
+            if L == 0 or L > MAXH: raise I3DError('badHeader: implausible hidden header length')
+            # SPEC 1.1: deshacer el XOR y dar la vuelta al flujo
+            text = _inflate_header(_unhide(raw[pre + 8:pre + 8 + L])[::-1], 'the hidden header')
+            return _utf8(text).replace('\r\n', '\n'), pre + 8 + L
+        if raw[4:6] == b'01':
+            try: return attempt(6)
+            except I3DError as e1:
+                try: return attempt(4)
+                except I3DError: raise e1
+        return attempt(4)
     # la cabecera acaba en la PRIMERA linea que es exactamente '---' (CR opcional)
     pos = 0
     while True:
@@ -109,22 +141,83 @@ def _split_header(raw):
             return _utf8(raw[:pos]), nl + 1
         pos = nl + 1
 
+# ====================================================================== headercrc
+# (2026-11-30, la auditoria FM115) 'headercrc = xxxxxxxx', la ultima linea antes de '---': el
+# CRC-32 de la cabecera NORMALIZADA (SPEC 2): las lineas tras la firma, sin CR, sin comentario
+# y sin ningun blanco FUERA de comillas; las vacias y la de headercrc no cuentan; unidas con LF.
+# Si no cuadra: se lee igual y se avisa (no es un error)
+def _norm_line(l):
+    s, o, q, i = _strip_comment_raw(l), [], False, 0
+    while i < len(s):
+        ch = s[i]
+        if q and _is_escape(s, i): o.append(s[i:i + 2]); i += 2; continue
+        if ch == '"': q = not q
+        if q or ch not in ' \t\r\v\f': o.append(ch)
+        i += 1
+    return ''.join(o)
+
+def _strip_comment_raw(line):
+    q, i = False, 0
+    while i < len(line):
+        if q and _is_escape(line, i): i += 2; continue
+        if line[i] == '"': q = not q
+        elif line[i] == '#' and not q: return line[:i]
+        i += 1
+    return line
+
+def header_crc_hex(text):
+    # text: la cabecera en texto entera, con su firma (la primera linea, que no cuenta)
+    L = [n for n in (_norm_line(l[:-1] if l.endswith('\r') else l) for l in text.split('\n')[1:]) if n and not n.startswith('headercrc=')]
+    return '%08x' % (zlib.crc32('\n'.join(L).encode('utf-8')) & 0xffffffff)
+
+def _header_crc(text, E, what):
+    v = [e[2] for e in E if e[0] == 'headercrc']
+    if not v: return 0
+    if v[0].strip().lower() == header_crc_hex(text): return 1
+    warnings.warn("%s: the text of the header does not match its headercrc (%s, now %s): it changed after it was written. "
+                  "If it was edited by hand on purpose, run 'i3dtool reseal FILE' or delete the headercrc line" % (what, v[0], header_crc_hex(text)))
+    return -1
+
 # key [anotacion, que se SALTA] (subindices) = valor ;  o  $VARIABLE$ = "valor"
 ENTRY = re.compile(r'^([A-Za-z0-9_.]+|\$[A-Za-z0-9_]+\$)(?:\[[^\]]*\])?(\([^)]*\))?\s*=\s*(.*)$')
 
 def _known(k):
     # las claves que v0 interpreta (SPEC 2-7); el resto son desconocidas
-    return k in ('X', 'Y', 'Z', 'T', 'transform', 'fill', 'data', 'header', 'thumbnail') or \
+    return k in ('X', 'Y', 'Z', 'T', 'transform', 'fill', 'data', 'header', 'thumbnail',
+                 'registration.target', 'registration.transformation') or \
            k.startswith(('$', 'info.'))
+
+def _registration(E):
+    # registration.target = "texto", registration.transformation = 12 numeros (SPEC 3.3;
+    # 2026-12-01, la auditoria DF104); opcionales; mal escritas, badHeader
+    R = {}
+    for k, sub, v in E:
+        if k not in ('registration.target', 'registration.transformation'): continue
+        if sub is not None: raise I3DError('badHeader: %s takes no ( ) subscript' % k)
+        if k == 'registration.target':
+            try: t = _string_tokens(v)
+            except I3DError as e: raise I3DError('badHeader: registration.target: %s' % e)
+            if len(t) != 1 or not (isinstance(t[0], tuple) and t[0][0] == '"') or not v.strip().endswith('"'):
+                raise I3DError('badHeader: registration.target must be a quoted string')
+            R['target'] = t[0][1]
+        else:
+            try: a = _numbers(v.split(), 'registration.transformation')
+            except I3DError as e: raise I3DError('badHeader: %s' % e)
+            if len(a) != 12: raise I3DError('badHeader: registration.transformation needs 12 numbers, not %d' % len(a))
+            if not all(np.isfinite(a)): raise I3DError('badHeader: registration.transformation has a number that is not finite')
+            A = np.eye(4);  A[:3, :] = np.array(a, dtype=float).reshape(3, 4)
+            R['transformation'] = A
+    return R
 
 def _entries(text, magic='I3D'):
     # magic: la primera linea de la cabecera, 'I3D' (o 'MI3D', SPEC 14);
     # None, el texto de una parte <hidden> (SPEC 1.2), que no la lleva
     lines = text.split('\n')
     if magic:
-        # ES 'I3D', sin nada delante ni version (SPEC 1), y puede seguir un
-        # comentario: 'I3D  # ...'. 'I3D 0.1', 'I3D 2'... son badMagic
+        # ES 'I3D01' (desde 2026-11-30, DF102) o 'I3D', sin nada delante (SPEC 1), y puede
+        # seguir un comentario: 'I3D01  # ...'. 'I3D 0.1', 'I3D02'... son badMagic
         l0 = lines[0].rstrip('\r')
+        if magic == 'I3D' and l0.startswith('I3D01'): magic = 'I3D01'
         rest = l0[len(magic):]
         if not l0.startswith(magic) or (rest and not rest[0].isspace()) or _strip_comment(rest).strip(): raise I3DError('badMagic: bad magic: %r' % lines[0])
         lines = lines[1:]
@@ -155,18 +248,17 @@ def _expand_hidden(E, raw, b0):
     if len(at) > 1: raise I3DError('badHeader: repeated key header')
     q = at[0]
     d = _descriptor(E[q][2])
-    if d['encoding'] != 'hidden': raise I3DError('badDescriptor: header takes a <hidden @a:b> descriptor')
-    if set(d) - {'encoding', 'offset', 'length', 'crc'} or 'offset' not in d or d['length'] is None:
-        raise I3DError('badDescriptor: <hidden> is <hidden @a:b>: where its bytes are, nothing else')
+    # <folded> desde 2026-11-30 (la auditoria DF107); <hidden>, el nombre de antes, igual
+    if d['encoding'] not in ('folded', 'hidden'): raise I3DError('badDescriptor: header takes a <folded @a:b> descriptor')
+    if set(d) - {'encoding', 'offset', 'length', 'crc', 'crc0'} or 'offset' not in d or d['length'] is None:
+        raise I3DError('badDescriptor: <folded> is <folded @a:b>: where its bytes are, nothing else')
     L = d['length']
     if L == 'EOF': L = len(raw) - (b0 + d['offset'])
     if L <= 0 or b0 + d['offset'] + L > len(raw): raise I3DError('truncated: the file ends inside the <hidden> part of the header')
-    z = zlib.decompressobj()
+    blk = raw[b0 + d['offset']: b0 + d['offset'] + L]
+    if 'crc0' in d and (zlib.crc32(blk) & 0xffffffff) != d['crc0']: raise I3DError('badCRC: the <folded> part of the header fails its crc0')
     # SPEC 1.2: deshacer el XOR con SUS constantes, y dar la vuelta al flujo
-    try: text = z.decompress(_unhide(raw[b0 + d['offset']: b0 + d['offset'] + L], SEED_HIDDEN, MULT_HIDDEN)[::-1])
-    except zlib.error as e: raise I3DError('badHeader: the <hidden> part of the header does not inflate (%s)' % e)
-    if not z.eof: raise I3DError('badHeader: the <hidden> part of the header does not inflate')
-    if z.unused_data: raise I3DError('badHeader: the <hidden> part of the header has bytes after its zlib stream')
+    text = _inflate_header(_unhide(blk, SEED_HIDDEN, MULT_HIDDEN)[::-1], 'the <hidden> part of the header')
     # el crc, opcional: de los bytes inflados tal cual
     if 'crc' in d and (zlib.crc32(text) & 0xffffffff) != d['crc']: raise I3DError('badCRC: the <hidden> part of the header fails its crc')
     H = _entries(_utf8(text).replace('\r\n', '\n'), magic=None)
@@ -262,8 +354,15 @@ def _descriptor(val):
             elif m2.group(2) == ':':
                 d['length'] = 'EOF' if m2.group(3) == 'EOF' else int(m2.group(3)) - d['offset'] + 1
                 if d['length'] != 'EOF' and d['length'] < 1: raise I3DError('@a:b with b < a')
-        elif t == 'crc':
-            d['crc'] = int(tok[i+1], 16); i += 1
+        elif t in ('crc', 'crc0'):
+            # crc0 (2026-11-30, DF106): el de los bytes tal cual en el fichero
+            h = tok[i+1] if i + 1 < len(tok) and isinstance(tok[i+1], str) else ''
+            if not re.fullmatch(r'[0-9A-Fa-f]{8}', h) or t in d: raise I3DError('badDescriptor: %s needs 8 hex digits, once' % t)
+            d[t] = int(h, 16); i += 1
+        elif t == 'shuffle':
+            # (2026-11-30, DF111) los bytes barajados por elemento antes del zlib
+            if 'shuffle' in d: raise I3DError('badDescriptor: shuffle twice')
+            d['shuffle'] = True
         elif t == 'frames':
             # a:b, 1-based, 1 <= a <= b: un 0 o un negativo no es "todos"
             f = tok[i+1] if i + 1 < len(tok) and isinstance(tok[i+1], str) else ''
@@ -276,6 +375,8 @@ def _descriptor(val):
         else: raise I3DError('unknown descriptor token %r' % (t,))
         i += 1
     if 'frames' in d and d['encoding'] != 'dicom': raise I3DError('badDescriptor: frames is for <dicom> only: ' + val)
+    if 'shuffle' in d and d['encoding'] != 'zlib': raise I3DError('badDescriptor: shuffle is for <zlib> only: ' + val)
+    if 'crc0' in d and d['encoding'] in ('dicom', 'missing'): raise I3DError('badDescriptor: crc0 is for a block with bytes in the file: ' + val)
     return d
 
 def _jpegls_near(b):
@@ -325,6 +426,26 @@ def _info(v, variables, key):
         except ValueError: pass
     return v
 
+DEVICES = re.compile(r'(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9]|LPT[0-9])(\..*)?', re.I)
+
+def _resolve_dicom(p, variables, given, i3dpath, any_path=False):
+    # SPEC 4 (2026-11-30, la auditoria FM118 / DF127): "$DICOMDIR$/<relativa>", dentro de
+    # $DICOMDIR$ (sin '..', sin ':', sin nombres de dispositivo); un $DICOMDIR$ del FICHERO
+    # no puede empezar por // (red, dispositivo). Si no, outsidePath. any_path: sin la regla
+    if any_path: return _resolve(p, variables, i3dpath)
+    if not (p.startswith('$DICOMDIR$') and len(p) > 11 and p[10] in '/\\'):
+        raise I3DError('outsidePath: <dicom "%s">: the path does not start with $DICOMDIR$/' % p)
+    if '$DICOMDIR$' not in variables: raise I3DError('badVariable: undefined variable $DICOMDIR$ in <dicom "%s">' % p)
+    rest = _substitute(p[11:], variables).replace('\\', '/')
+    if not rest or rest[0] == '/': raise I3DError('outsidePath: <dicom "%s">: nothing, or an absolute path, after $DICOMDIR$/' % p)
+    for c in rest.split('/'):
+        if c == '..' or ':' in c or DEVICES.fullmatch(c.rstrip(' ')):
+            raise I3DError('outsidePath: <dicom "%s">: %r is not inside $DICOMDIR$' % (p, c))
+    dd = variables['$DICOMDIR$'].replace('\\', '/')
+    if '$DICOMDIR$' not in given and dd.startswith('//'):
+        raise I3DError("outsidePath: the file's own $DICOMDIR$ %r is a network path or a device" % variables['$DICOMDIR$'])
+    return _resolve(p, variables, i3dpath)
+
 def _resolve(p, variables, i3dpath):
     # las variables, y una ruta relativa, respecto al directorio del .i3d
     p = _substitute(p, variables).replace('\\', '/')
@@ -349,6 +470,7 @@ def _png_thumb(raw, b0, d, name):
     # decodifica igual
     if L <= 0 or b0 + d['offset'] + L > len(raw): raise I3DError('truncated: the file ends inside ' + name)
     fb = raw[b0 + d['offset']: b0 + d['offset'] + L]
+    if 'crc0' in d and (zlib.crc32(fb) & 0xffffffff) != d['crc0']: raise I3DError('badCRC: %s fails its crc0 (the PNG bytes)' % name)
     # gris de 8 bits y nada mas: la cabecera IHDR (bit depth, colour type) a mano
     if fb[:8] != b'\x89PNG\r\n\x1a\n' or fb[12:16] != b'IHDR': raise I3DError('badBlock: not a PNG: ' + name)
     w, h = struct.unpack('>II', fb[16:24]);  bit, ct = fb[24], fb[25]
@@ -406,17 +528,22 @@ def _dicom_planes(fn, dt, ni, nj, nplanes, frames):
     if a.dtype != dt: raise I3DError('dicom %s holds %s, the descriptor says %s' % (fn, a.dtype, dt))
     return np.ascontiguousarray(a).astype(dt.newbyteorder('<')).tobytes()
 
-def read_i3d(path, variables=None):
-    return _read(open(path, 'rb').read(), path, variables)
+def read_i3d(path, variables=None, any_path=False, thumbnail=True):
+    # any_path: las rutas de <dicom> sin la regla de SPEC 4 (un fichero propio). thumbnail:
+    # False, no se decodifica (2026-11-30, la auditoria DF130: la miniatura es perezosa, un
+    # lector sin imagecodecs lee igual data de un fichero float; ver tambien 'thumbnail_error')
+    return _read(open(path, 'rb').read(), path, variables, any_path, thumbnail)
 
-def _read(raw, path, variables):
+def _read(raw, path, variables, any_path=False, want_thumb=True):
     # raw: los bytes del fichero, o los de un miembro de un .mi3d (SPEC 14): sus
     # offsets son de SU binario, y su tamano es el suyo. path: de donde salen las
     # rutas relativas (la del contenedor, para un miembro)
     if raw[:4] == b'MI3D': raise I3DError('badMagic: a .mi3d container, not an .i3d: open one of its members (SPEC 14)')
     text, b0 = _split_header(raw)
-    E = _expand_hidden(_entries(text), raw, b0)
-    I = {'entries': E}
+    E0 = _entries(text)
+    hc = _header_crc(text, E0, path)                   # FM115: antes de desplegar <folded>
+    E = _expand_hidden(E0, raw, b0)
+    I = {'entries': E, 'version': 1 if (raw[:6] == b'I3Db01' or text.startswith('I3D01')) else 0, 'header_crc': hc}
     # una clave sin ( ) aparece UNA vez (SPEC 2): no hay "gana la ultima"
     once = set()
     for k, sub, _ in E:
@@ -429,6 +556,7 @@ def _read(raw, path, variables):
         t = _string_tokens(v.strip())
         if len(t) != 1 or not (isinstance(t[0], tuple) and t[0][0] == '"'): raise I3DError('%s must be a quoted string' % k)
         V[k] = t[0][1]
+    given = {('$%s$' % k.strip('$')) for k in (variables or {})}
     V.update({('$%s$' % k.strip('$')): v for k, v in (variables or {}).items()})
     I['info'], I['info_errors'] = {}, {}
     for k, _, v in E:
@@ -448,6 +576,7 @@ def _read(raw, path, variables):
         elif len(v) == 12: A[:3, :] = np.array(v).reshape(3, 4)
         else: raise I3DError('transform needs 3 or 12 numbers, not %d' % len(v))
     I['transform'] = A
+    I['registration'] = _registration(E)                 # DF104
 
     ext = [I['X'].size, I['Y'].size, I['Z'].size, I['T'].size]
     blocks = []
@@ -457,7 +586,7 @@ def _read(raw, path, variables):
         d = _descriptor(val)
         # <png> y <gif> son del thumbnail (SPEC 4); <hidden>, de la clave header (SPEC 1.2)
         if d['encoding'] in ('png', 'gif'): raise I3DError('badDescriptor: <%s> is for the thumbnail only, not for a data block' % d['encoding'])
-        if d['encoding'] == 'hidden': raise I3DError('badDescriptor: <hidden> is for the key header only')
+        if d['encoding'] in ('hidden', 'folded'): raise I3DError('badDescriptor: <%s> is for the key header only' % d['encoding'])
         # SPEC 5.2: si falta i, j o k vale ':'; si falta t vale 1; un componente
         # que falta tambien vale 1. Asi  data = <...>  es data(:,:,:,1)
         sp = ss[:3] + [':'] * (3 - len(ss[:3]))
@@ -481,6 +610,7 @@ def _read(raw, path, variables):
     types = sorted({b[2]['type'] for b in blocks if 'type' in b[2]})
     if len(types) != 1: raise I3DError('mixed block types %s: promotion not implemented here' % types)
     dt = np.dtype(TYPES[types[0]])
+    logical = types[0] == 'logical'
     # fill (SPEC 5.5): lo que vale un <missing>. Default 0 en enteros, NaN en
     # float; y tiene que CABER en el tipo
     e = [x for x in E if x[0] == 'fill']
@@ -489,7 +619,7 @@ def _read(raw, path, variables):
     else:
         fill = int(e[0][2]) if e else 0
         info = np.iinfo(dt)
-        if not (info.min <= fill <= info.max): raise I3DError('badHeader: fill %d does not fit in %s' % (fill, types[0]))
+        if not (info.min <= fill <= info.max) or (logical and fill not in (0, 1)): raise I3DError('badHeader: fill %d does not fit in %s' % (fill, types[0]))
     # COBERTURA (SPEC 5.5), como el C++: ningun par de cajas se solapa y sus
     # volumenes suman el total. (Antes un contador uint8 por elemento, que daba
     # la vuelta: 257 copias del mismo bloque pasaban por "asignado una vez")
@@ -513,7 +643,7 @@ def _read(raw, path, variables):
         nbytes = int(np.prod(bshape)) * dt.itemsize
         if d['encoding'] == 'dicom':
             if not (bshape[0] == ext[0] and bshape[1] == ext[1]): raise I3DError('a dicom block is whole i,j planes')
-            fn = _resolve(d['path'], V, path)
+            fn = _resolve_dicom(d['path'], V, given, path, any_path)
             buf = _dicom_planes(fn, dt, ext[0], ext[1], int(np.prod(bshape[2:])), d.get('frames'))
             _crc(d, buf, 'a <dicom> block')
             blk = np.frombuffer(buf, dtype=dt).reshape(bshape, order='F')
@@ -540,10 +670,20 @@ def _read(raw, path, variables):
             filebytes = raw[b0 + d['offset']: b0 + d['offset'] + L]
         else:
             raise I3DError('encoding %s not implemented in the reference reader' % d['encoding'])
+        if 'crc0' in d and (zlib.crc32(filebytes) & 0xffffffff) != d['crc0']:
+            raise I3DError('badCRC: the bytes in the file of the block %s fail its crc0' % val)
         if d['encoding'] == 'raw':
             buf = filebytes
         elif d['encoding'] == 'zlib':
-            buf = zlib.decompress(filebytes)
+            z = zlib.decompressobj()
+            try: buf = z.decompress(filebytes)
+            except zlib.error as e: raise I3DError('badBlock: zlib error in %s (%s)' % (val, e))
+            if not z.eof: raise I3DError('badBlock: zlib block ends before its stream does: ' + val)
+            # el flujo ocupa EXACTAMENTE el bloque (2026-11-30, FM117 d)
+            if z.unused_data: raise I3DError('badBlock: a <zlib> block has bytes after its zlib stream: ' + val)
+            if d.get('shuffle') and dt.itemsize > 1:
+                # deshacer el barajado por elemento (DF111): el byte b del elemento i, en b*n + i
+                buf = np.frombuffer(buf, np.uint8).reshape(dt.itemsize, -1).T.tobytes()
         elif d['encoding'] == 'jpegls':
             # SPEC 4: los planos i,j ENTEROS del bloque apilados en UNA imagen
             # (ancho = ni, alto = nj * planos: la x es la i, y los planos en orden
@@ -572,18 +712,19 @@ def _read(raw, path, variables):
             raise I3DError('encoding %s not implemented in the reference reader' % d['encoding'])
         if len(buf) != nbytes: raise I3DError('block has %d bytes, expected %d' % (len(buf), nbytes))
         _crc(d, buf, 'a data block')
+        if logical and any(b > 1 for b in set(buf)): raise I3DError('badBlock: a logical block holds 0 and 1 only')
         # los bytes, en orden columna i j k t c (SPEC 5.3: no hay otro)
         blk = np.frombuffer(buf, dtype=dt).reshape(bshape, order='F')
         sl = tuple(slice(l, h) for l, h in box)
         data[sl] = blk
     if ncd == 0: data = data.reshape(ext, order='F')
-    I['data'] = data
+    I['data'] = data.astype(bool) if logical else data
 
     # el thumbnail en raw/zlib/png: uint8 {r c}, {r c 1 f} o {r c 3 f}, en orden columna
     # (SPEC 7); None si no hay
     I['thumbnail'] = None
     for name, sub, val in E:
-        if name != 'thumbnail': continue
+        if name != 'thumbnail' or not want_thumb: continue
         d = _descriptor(val)
         if d['encoding'] not in ('raw', 'zlib', 'png') or 'shape' not in d: continue
         s = d['shape']
@@ -592,6 +733,12 @@ def _read(raw, path, variables):
         if int(np.prod([int(x) for x in s], dtype=object)) > 2 ** 31:          # SPEC 7: a preview, at most 2^31 bytes
             raise I3DError('badDescriptor: the thumbnail ' + val + ' is larger than 2^31 bytes')
         if d['encoding'] == 'png':
+            # sin imagecodecs no se puede decodificar: el fichero se lee igual, sin miniatura
+            # (SPEC 4: un error AL PEDIRLO; 2026-11-30, la auditoria DF130)
+            try: import imagecodecs  # noqa: F401
+            except ImportError:
+                I['thumbnail_error'] = 'unsupportedEncoding: <png> needs imagecodecs'
+                continue
             I['thumbnail'] = _png_thumb(raw, b0, d, name)
             continue
         adt = np.dtype(TYPES[d['type']])
@@ -606,6 +753,7 @@ def _read(raw, path, variables):
         if need is None or b0 + d['offset'] + need > len(raw):
             raise I3DError('truncated: the file ends inside ' + name)
         fb = raw[b0 + d['offset']: b0 + d['offset'] + need]
+        if 'crc0' in d and (zlib.crc32(fb) & 0xffffffff) != d['crc0']: raise I3DError('badCRC: %s fails its crc0' % name)
         buf = fb if d['encoding'] == 'raw' else zlib.decompress(fb)
         if len(buf) != n: raise I3DError('%s has %d bytes, expected %d' % (name, len(buf), n))
         _crc(d, buf, name)
@@ -635,7 +783,7 @@ def read_mi3d(path, n=None, variables=None):
     return _read(m, path, variables)
 
 def _container(raw):
-    if raw[:3] == b'I3D' and raw[3:4] in (b'b', b' ', b'\t', b'\r', b'\n'): raise I3DError('badMagic: an .i3d, not a .mi3d container')
+    if raw[:3] == b'I3D' and raw[3:4] in (b'b', b'0', b' ', b'\t', b'\r', b'\n'): raise I3DError('badMagic: an .i3d, not a .mi3d container')
     # la cabecera, solo en texto: hasta la PRIMERA linea que es exactamente ---
     pos = 0
     while True:
@@ -645,7 +793,9 @@ def _container(raw):
         if nl < 0: raise I3DError('badHeader: no terminator line ---')
         pos = nl + 1
     text, b0 = _utf8(raw[:pos]), min(end + 1, len(raw))
-    E = _expand_hidden(_entries(text, magic='MI3D'), raw, b0)
+    E0 = _entries(text, magic='MI3D')
+    hc = _header_crc(text, E0, 'the container')       # FM115
+    E = _expand_hidden(E0, raw, b0)
     once = set()
     for k, sub, _ in E:
         if k == 'i3d' or sub is not None: continue
@@ -671,7 +821,8 @@ def _container(raw):
         if L == 'EOF': L = len(raw) - (b0 + d['offset'])
         if L <= 0 or b0 + d['offset'] + L > len(raw): raise I3DError('truncated: the file ends inside member %d' % n)
         members[n] = (b0 + d['offset'], L, d.get('crc'))
-    return {'N': N, 'members': members, 'entries': E, 'header': text, 'binstart': b0}
+    return {'N': N, 'members': members, 'entries': E, 'header': text, 'binstart': b0, 'header_crc': hc,
+            'registration': _registration(E)}         # DF104: el del contenedor
 
 if __name__ == '__main__':
     I = read_i3d(sys.argv[1])

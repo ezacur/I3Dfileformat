@@ -8,9 +8,10 @@
 //   i3dtool compact   F.mi3d [--renumber]           sin bytes sueltos (y sin huecos)
 //   i3dtool extract   F.mi3d [N ...] [--outdir D]   los miembros, a .i3d sueltos
 //   i3dtool dump      F [--member N] [--no-hidden]  la cabecera en texto, con su parte oculta
-//   i3dtool verify    F ...                          leer TODO: datos, thumbnail, crc
+//   i3dtool verify    F ...                          leer TODO: datos, thumbnail, crc, headercrc
+//   i3dtool reseal    F ...                          rehacer la headercrc (tras editar a mano)
 //   i3dtool rewrite   F (--i3db | --text) [-o OUT]   la cabecera entera oculta (I3Db) o en texto
-//   i3dtool anonymize -p PERFIL F ... [-o OUT | --outdir D] [--dry-run]
+//   i3dtool anonymize -p PERFIL F ... [-o OUT | --outdir D [--overwrite]] [--dry-run]
 //   i3dtool audit     -p PERFIL RUTA ...             que se ve que el perfil ocultaria
 //   i3dtool profile   [e11]                          el perfil DICOM E.1-1 de serie
 //
@@ -71,6 +72,14 @@ static Opts parse_( const Args &a , const std::set<std::string> &withValue , con
   return o;
 }
 
+// un numero de miembro: cifras, 1 a 100000; otra cosa es un MAL USO, codigo 2 (2026-11-30, la
+// auditoria FM117 f: salia el mensaje de std::stoi y codigo 1)
+static int num_( const std::string &s ){
+  if( s.empty() || s.size() > 6 || s.find_first_not_of( "0123456789" ) != std::string::npos || std::stoi( s ) < 1 || std::stoi( s ) > 100000 )
+    throw Usage( "a member is a number from 1 to 100000, not '" + s + "'" );
+  return std::stoi( s );
+}
+
 static bool is_mi3d_( const std::string &f ){
   std::ifstream s( P_( f ) , std::ios::binary );
   char m[4] = { 0 , 0 , 0 , 0 };
@@ -78,25 +87,49 @@ static bool is_mi3d_( const std::string &f ){
   return s.gcount() == 4 && std::memcmp( m , "MI3D" , 4 ) == 0;
 }
 
-// los .i3d / .mi3d de una lista de ficheros y carpetas (las carpetas, enteras)
-static std::vector<std::string> expand_( const std::vector<std::string> &in ){
-  std::vector<std::string> F;
+// los .i3d / .mi3d de una lista de ficheros y carpetas (las carpetas, enteras), cada uno con
+// su ruta RELATIVA a la carpeta que se dio (un fichero suelto: su nombre). anonymize --outdir
+// la conserva (2026-12-01, la auditoria FM104: con solo el nombre, estudio1/001.i3d y
+// estudio2/001.i3d iban al mismo fichero de salida y el segundo pisaba al primero)
+struct Input { std::string file , rel; };
+static std::vector<Input> inputs_( const std::vector<std::string> &in ){
+  std::vector<Input> F;
   for( const std::string &p : in ){
     std::error_code ec;
     if( fs::is_directory( P_( p ) , ec ) ){
-      std::vector<std::string> d;
-      for( auto it = fs::recursive_directory_iterator( P_( p ) , fs::directory_options::skip_permission_denied , ec ) ; it != fs::recursive_directory_iterator() ; it.increment( ec ) ){
+      fs::path b = P_( p ).lexically_normal();
+      if( b.filename().empty() && b.has_parent_path() && b.parent_path() != b ) b = b.parent_path();   // in/ -> in
+      std::vector<Input> d;
+      for( auto it = fs::recursive_directory_iterator( b , fs::directory_options::skip_permission_denied , ec ) ; it != fs::recursive_directory_iterator() ; it.increment( ec ) ){
         if( ec ) break;
         if( !it->is_regular_file( ec ) ) continue;
         std::string x = it->path().extension().u8string();
         for( char &c : x ) c = (char)tolower( (unsigned char)c );
-        if( x == ".i3d" || x == ".mi3d" ) d.push_back( U8_( it->path() ) );
+        if( x != ".i3d" && x != ".mi3d" ) continue;
+        fs::path r = it->path().lexically_relative( b );
+        if( r.empty() || *r.begin() == ".." ) r = it->path().filename();
+        d.push_back( { U8_( it->path() ) , U8_( r ) } );
       }
-      std::sort( d.begin() , d.end() );
+      std::sort( d.begin() , d.end() , []( const Input &x , const Input &y ){ return x.file < y.file; } );
       F.insert( F.end() , d.begin() , d.end() );
-    } else F.push_back( p );
+    } else F.push_back( { p , U8_( P_( p ).filename() ) } );
   }
   return F;
+}
+static std::vector<std::string> expand_( const std::vector<std::string> &in ){
+  std::vector<std::string> F;
+  for( const Input &x : inputs_( in ) ) F.push_back( x.file );
+  return F;
+}
+
+// una ruta para comparar: absoluta, sin . ni .., y en minusculas (Windows no distingue)
+static std::string path_key_( const std::string &f ){
+  std::error_code ec;
+  fs::path p = fs::weakly_canonical( P_( f ) , ec );
+  if( ec ) p = fs::absolute( P_( f ) , ec );
+  std::string s = U8_( p.lexically_normal() );
+  for( char &c : s ) c = (char)tolower( (unsigned char)c );
+  return s;
 }
 
 // ---------------------------------------------------------------- perfiles
@@ -180,9 +213,7 @@ static int remove_( const Args &a ){
   if( o.pos.size() < 2 ) throw Usage( "remove F.mi3d N [N ...] [--compact [--renumber]]" );
   std::vector<int> ns;
   for( size_t i = 1 ; i < o.pos.size() ; i++ ){
-    const std::string &s = o.pos[i];
-    if( s.empty() || s.find_first_not_of( "0123456789" ) != std::string::npos ) throw Usage( "a member is a number, not '" + s + "'" );
-    ns.push_back( std::stoi( s ) );
+    ns.push_back( num_( o.pos[i] ) );
   }
   i3d::mi3d::remove( o.pos[0] , ns , o.get( "--comment" ) );
   if( o.has( "--compact" ) || o.has( "--renumber" ) ) i3d::mi3d::compact( o.pos[0] , o.has( "--renumber" ) , 0 , o.get( "--comment" ) );
@@ -204,13 +235,22 @@ static std::string safe_name_( std::string s ){
   if( s.size() > 120 ) s.resize( 120 );
   return s;
 }
+// como mucho n bytes, sin partir un caracter UTF-8, y sin espacio ni punto al final
+static std::string cut_( std::string s , size_t n ){
+  if( s.size() > n ){
+    while( n > 0 && ( (unsigned char)s[n] & 0xC0 ) == 0x80 ) n--;
+    s.resize( n );
+  }
+  while( !s.empty() && ( s.back() == ' ' || s.back() == '.' ) ) s.pop_back();
+  return s;
+}
 static int extract_( const Args &a ){
-  Opts o = parse_( a , { "--outdir" } , {} );
-  if( o.pos.empty() ) throw Usage( "extract F.mi3d [N ...] [--outdir D]" );
+  Opts o = parse_( a , { "--outdir" } , { "--lazy-keep" } );
+  if( o.pos.empty() ) throw Usage( "extract F.mi3d [N ...] [--outdir D] [--lazy-keep]" );
   const std::string f = o.pos[0];
-  i3d::Container C( f );
   std::vector<int> ns;
-  for( size_t i = 1 ; i < o.pos.size() ; i++ ) ns.push_back( std::stoi( o.pos[i] ) );
+  for( size_t i = 1 ; i < o.pos.size() ; i++ ) ns.push_back( num_( o.pos[i] ) );
+  i3d::Container C( f );
   if( ns.empty() ) for( int n = 1 ; n <= C.count() ; n++ ) if( C.present( n ) ) ns.push_back( n );
   const fs::path dir = o.val.count( "--outdir" ) ? P_( o.get( "--outdir" ) ) : P_( f ).parent_path();
   std::error_code ec;  fs::create_directories( dir , ec );
@@ -223,18 +263,26 @@ static int extract_( const Args &a ){
     std::string tag = t != T.end() ? t->second : "";
     if( tag.size() >= 4 && _stricmp( tag.c_str() + tag.size() - 4 , ".i3d" ) == 0 ) tag.resize( tag.size() - 4 );
     char num[16];  std::snprintf( num , sizeof num , "%03d" , n );
-    const std::string name = safe_name_( stem + "." + num + ( tag.empty() ? "" : "." + tag ) ) + ".i3d";
+    // el numero del miembro siempre entra: se recortan el nombre y la etiqueta, no el numero
+    // (2026-12-01, al mirar la auditoria FM104: con un nombre de mas de 120 caracteres el recorte
+    // se llevaba el numero y todos los miembros iban al mismo fichero)
+    const std::string head = cut_( safe_name_( stem ) , 80 ) , etag = cut_( safe_name_( tag ) , 36 );
+    const std::string name = safe_name_( head + "." + num + ( etag.empty() ? "" : "." + etag ) ) + ".i3d";
     const fs::path to = dir / P_( name );
     {
       i3d::File S( f , {} , base , size );               // que se lee como un .i3d
-      for( const auto &e : S.entries() )
-        if( e.key == "data" && e.value.find( "<dicom" ) != std::string::npos ){
-          err_( "i3dtool extract: warning: member " + std::to_string( n ) + " references .dcm files; relative paths resolve from the new folder\n" );
-          break;
-        }
+      // un Lazy con rutas RELATIVAS, a otra carpeta: no resolverian. Un error (lazyFolder),
+      // como en mi3d_extract, salvo --lazy-keep (2026-11-30, la auditoria FM108: era un aviso)
+      if( i3d::detail::lazy_relative( S.entries() ) && i3d::detail::folder_key( f ) != i3d::detail::folder_key( U8_( to ) ) ){
+        if( !o.has( "--lazy-keep" ) )
+          throw Error( "lazyFolder" , "member " + std::to_string( n ) + " is Lazy with RELATIVE paths: from '" + U8_( dir ) + "' they would not resolve (SPEC 14.8); --lazy-keep to extract it anyway" );
+        err_( "i3dtool extract: warning: member " + std::to_string( n ) + " is Lazy with relative paths; they resolve from the new folder\n" );
+      }
     }
-    std::ifstream s( P_( f ) , std::ios::binary );
-    std::ofstream w( to , std::ios::binary | std::ios::trunc );
+    // con el prefijo largo si hace falta (una ruta de mas de 260 no abria y salia 'truncated')
+    std::ifstream s( i3d::detail::fs_path( f ) , std::ios::binary );
+    std::ofstream w( i3d::detail::fs_path( U8_( to ) ) , std::ios::binary | std::ios::trunc );
+    if( !s ) throw Error( "cannotOpen" , "cannot read '" + f + "'" );
     if( !w ) throw Error( "cannotOpen" , "cannot write '" + U8_( to ) + "'" );
     s.seekg( base );
     std::vector<char> buf( 1 << 24 );
@@ -271,7 +319,7 @@ static int dump_( const Args &a ){
   const bool hid = !o.has( "--no-hidden" );
   if( !is_mi3d_( f ) ){ dump_i3d_( i3d::File( f ) , hid );  return 0; }
   i3d::Container C( f );
-  const int only = o.val.count( "--member" ) ? std::stoi( o.get( "--member" ) ) : 0;
+  const int only = o.val.count( "--member" ) ? num_( o.get( "--member" ) ) : 0;
   if( !only ){
     out_( "# ======== " + f + ": the container\n" );
     out_( ensure_nl_( C.header() ) );
@@ -286,7 +334,12 @@ static int dump_( const Args &a ){
   int rc = 0;
   for( int n = 1 ; n <= C.count() ; n++ ){
     if( only && n != only ) continue;
-    if( !C.present( n ) ){ out_( "\n# ======== i3d(" + std::to_string( n ) + "): a hole\n" );  continue; }
+    if( !C.present( n ) ){
+      // los huecos seguidos, en UNA linea (2026-11-30, la auditoria FM107)
+      int e = n;  while( !only && e < C.count() && !C.present( e + 1 ) ) e++;
+      out_( e == n ? "\n# ======== i3d(" + std::to_string( n ) + "): a hole\n" : "\n# ======== i3d(" + std::to_string( n ) + ".." + std::to_string( e ) + "): holes\n" );
+      n = e;  continue;
+    }
     auto t = T.find( n );
     out_( "\n# ======== i3d(" + std::to_string( n ) + ")" + ( t != T.end() ? "  " + t->second : "" ) + "\n" );
     try { dump_i3d_( C.open( n ) , hid ); }
@@ -297,15 +350,22 @@ static int dump_( const Args &a ){
 
 // ---------------------------------------------------------------- verify
 static std::string verify_file_( const i3d::File &F ){
-  std::vector<uint8_t> buf( F.data_bytes() );
-  F.read_data( buf.data() , buf.size() );
+  // BLOQUE A BLOQUE, sin reservar el volumen entero (2026-11-30, la auditoria FM105: un .i3d
+  // de 181 bytes que declara 2^48 bytes de data, casi todo <missing>, tumbaba el verify de
+  // toda la carpeta con bad_alloc)
+  F.verify_blocks();
   std::string s;
   for( size_t i = 0 ; i < F.data_shape().size() ; i++ ) s += ( i ? " x " : "" ) + std::to_string( F.data_shape()[i] );
   s += " " + std::string( i3d::type_name( F.data_type() ) );
-  if( F.has_thumbnail() ){ F.read_thumbnail();  s += ", thumbnail"; }
+  if( F.has_thumbnail() ) s += ", thumbnail";
   int bad = 0;  for( const auto &x : F.infos() ) if( x.kind == 'e' ) bad++;
   if( bad ) s += ", " + std::to_string( bad ) + " unreadable info.*";
   return s;
+}
+// la headercrc (2026-11-30, la auditoria FM115): si no cuadra es un FALLO de verify (los
+// lectores lo leen igual, con un aviso); sin ella, ok pero se dice que la cabecera no esta cubierta
+static void header_crc_( int st , const std::string &msg ){
+  if( st < 0 ) throw Error( "badHeaderCRC" , msg );
 }
 static int verify_( const Args &a ){
   Opts o = parse_( a , {} , {} );
@@ -313,18 +373,72 @@ static int verify_( const Args &a ){
   int rc = 0;
   for( const std::string &f : expand_( o.pos ) ){
     try {
-      if( !is_mi3d_( f ) ){ out_( "ok    " + f + "  [" + verify_file_( i3d::File( f ) ) + "]\n" );  continue; }
+      if( !is_mi3d_( f ) ){
+        i3d::File F( f );
+        const std::string s = verify_file_( F );
+        header_crc_( F.header_crc() , F.header_crc_message() );
+        out_( "ok    " + f + "  [" + s + "]" + ( F.header_crc() == 0 ? " (header not covered)" : "" ) + "\n" );
+        continue;
+      }
       i3d::Container C( f );
-      int ok = 0 , holes = 0 , bad = 0;
+      header_crc_( C.header_crc() , C.header_crc_message() );
+      int ok = 0 , holes = 0 , bad = 0 , nocrc = 0;
       for( int n = 1 ; n <= C.count() ; n++ ){
         if( !C.present( n ) ){ holes++;  continue; }
-        try { verify_file_( C.open( n ) );  ok++; }
+        try {
+          i3d::File F = C.open( n );
+          verify_file_( F );
+          header_crc_( F.header_crc() , F.header_crc_message() );
+          if( F.header_crc() == 0 ) nocrc++;
+          ok++;
+        }
         catch( const Error &e ){ bad++;  err_( "FAIL  " + f + " i3d(" + std::to_string( n ) + "): [" + e.id + "] " + e.what() + "\n" ); }
+        catch( const std::exception &e ){ bad++;  err_( "FAIL  " + f + " i3d(" + std::to_string( n ) + "): " + e.what() + "\n" ); }
       }
+      std::string nc;
+      if( C.header_crc() == 0 ) nc = " (header not covered" + std::string( nocrc ? ", nor those of " + std::to_string( nocrc ) + " stacks)" : ")" );
+      else if( nocrc ) nc = " (the headers of " + std::to_string( nocrc ) + " stacks not covered)";
       out_( std::string( bad ? "FAIL  " : "ok    " ) + f + "  [" + std::to_string( ok ) + " stacks" + ( holes ? ", " + std::to_string( holes ) + " holes" : "" ) +
-            ( bad ? ", " + std::to_string( bad ) + " failed" : "" ) + "]\n" );
+            ( bad ? ", " + std::to_string( bad ) + " failed" : "" ) + "]" + nc + "\n" );
       if( bad ) rc = 1;
     } catch( const Error &e ){ err_( "FAIL  " + f + ": [" + e.id + "] " + e.what() + "\n" );  rc = 1; }
+      catch( const std::exception &e ){ err_( "FAIL  " + f + ": " + e.what() + "\n" );  rc = 1; }   // bad_alloc...: este fichero, y se sigue (FM105)
+  }
+  return rc;
+}
+
+// ---------------------------------------------------------------- reseal
+// la headercrc rehecha, reescribiendo SOLO la cabecera (FM115): para despues de editarla a
+// mano. Un .i3d (o I3Db) con i3d::rewrite, en el mismo formato; un .mi3d, la cabecera del
+// contenedor en su sitio (mi3d::reseal). Los miembros de un .mi3d no se tocan: si alguno no
+// cuadra, se dice (extraerlo, reseal, y volver a meterlo)
+static int reseal_( const Args &a ){
+  Opts o = parse_( a , {} , {} );
+  if( o.pos.empty() ) throw Usage( "reseal F [F ...]" );
+  int rc = 0;
+  for( const std::string &f : expand_( o.pos ) ){
+    try {
+      if( !is_mi3d_( f ) ){
+        bool hid = false;  int st = 0;
+        { i3d::File F( f );  hid = F.hidden();  st = F.header_crc(); }
+        i3d::rewrite( f , f , hid );
+        i3d::File G( f );
+        if( G.header_crc() != 1 ) throw Error( "internal" , "the new headercrc does not match" );
+        out_( std::string( st == 1 ? "same  " : "ok    " ) + f + ( st == 1 ? "  (it already matched)" : "" ) + "\n" );
+        continue;
+      }
+      const int st = i3d::mi3d::reseal( f );
+      i3d::Container C( f );
+      int bad = 0;
+      for( int n = 1 ; n <= C.count() ; n++ ){
+        if( !C.present( n ) ) continue;
+        try { if( C.open( n ).header_crc() < 0 ){ bad++;  err_( "FAIL  " + f + " i3d(" + std::to_string( n ) + "): its own header does not match its headercrc: extract it, reseal it and put it back\n" ); } }
+        catch( const std::exception & ){}
+      }
+      out_( std::string( bad ? "FAIL  " : st == 1 ? "same  " : "ok    " ) + f + ( st == 1 ? "  (it already matched)" : "" ) + "\n" );
+      if( bad ) rc = 1;
+    } catch( const Error &e ){ err_( "FAIL  " + f + ": [" + e.id + "] " + e.what() + "\n" );  rc = 1; }
+      catch( const std::exception &e ){ err_( "FAIL  " + f + ": " + e.what() + "\n" );  rc = 1; }
   }
   return rc;
 }
@@ -346,21 +460,52 @@ static void print_changes_( const std::string &f , const std::vector<i3d::edit::
   (void)f;
 }
 static int anonymize_( const Args &a ){
-  Opts o = parse_( a , { "-p" , "-o" , "--outdir" , "--comment" } , { "--dry-run" , "--in-place" , "-v" } );
+  Opts o = parse_( a , { "-p" , "-o" , "--outdir" , "--comment" } , { "--dry-run" , "--in-place" , "-v" , "--overwrite" } );
   const i3d::edit::Profile P = profile_( o );
-  const auto files = expand_( o.pos );
-  if( files.empty() ) throw Usage( "anonymize -p PROFILE F [F ...] (-o OUT | --outdir D | --in-place | --dry-run)" );
+  const auto in = inputs_( o.pos );
+  if( in.empty() ) throw Usage( "anonymize -p PROFILE F [F ...] (-o OUT | --outdir D [--overwrite] | --in-place | --dry-run)" );
+  if( o.has( "--overwrite" ) && !o.has( "--outdir" ) ) throw Usage( "--overwrite goes with --outdir D" );
+  std::vector<std::string> files;  for( const Input &x : in ) files.push_back( x.file );
   const bool dry = o.has( "--dry-run" );
   if( !dry && !o.has( "-o" ) && !o.has( "--outdir" ) && !o.has( "--in-place" ) ) throw Usage( "say where: -o OUT (one file), --outdir D, or --in-place" );
   if( o.has( "-o" ) && files.size() != 1 ) throw Usage( "-o is for one file; for several, --outdir D" );
+  // --outdir: cada uno a D\<su ruta relativa> (la de dentro de la carpeta que se dio; un
+  // fichero suelto, su nombre), y ANTES de escribir nada: si dos van al mismo destino, o el
+  // destino ya existe y no es la propia entrada, no se escribe ninguno y codigo 1 (2026-12-01,
+  // la auditoria FM104: el segundo pisaba al primero en silencio, con '2 of 2 files' y codigo 0).
+  // --overwrite: un destino que ya existe se sustituye (se escribe a un temporal y se renombra,
+  // como toda escritura); dos entradas al mismo destino siguen siendo codigo 1 sin escribir nada
+  // (2026-12-01, Ernesto, la auditoria FM104, ronda 4)
+  const bool overwrite = o.has( "--overwrite" );
+  std::vector<std::string> dsts( in.size() );
+  if( o.has( "--outdir" ) && !o.has( "-o" ) ){
+    std::map<std::string,size_t> seen;
+    std::vector<std::string> bad;
+    for( size_t i = 0 ; i < in.size() ; i++ ){
+      dsts[i] = U8_( P_( o.get( "--outdir" ) ) / P_( in[i].rel ) );
+      const std::string k = path_key_( dsts[i] );
+      auto s = seen.find( k );
+      std::error_code ec;
+      if( s != seen.end() ) bad.push_back( "'" + in[s->second].file + "' and '" + in[i].file + "' would both go to '" + dsts[i] + "'" );
+      else if( !overwrite && fs::exists( P_( dsts[i] ) , ec ) && k != path_key_( in[i].file ) ) bad.push_back( "'" + dsts[i] + "' already exists (for '" + in[i].file + "')" );
+      seen.emplace( k , i );
+    }
+    if( !bad.empty() ){
+      for( const auto &b : bad ) err_( "FAIL  " + b + "\n" );
+      err_( "i3dtool anonymize: nothing " + std::string( dry ? "would be " : "" ) + "written: " + std::to_string( bad.size() ) + " output name(s) clash. Each file keeps its path inside --outdir; "
+            "remove what is already there, choose an empty --outdir, or (for names that already exist) --overwrite\n" );
+      return 1;
+    }
+  }
   int rc = 0 , nf = 0;
   std::map<std::string,int> moved;
-  for( const std::string &f : files ){
+  for( size_t i = 0 ; i < in.size() ; i++ ){
+    const std::string &f = in[i].file;
     std::string dst;
     if( o.has( "-o" ) ) dst = o.get( "-o" );
     else if( o.has( "--outdir" ) ){
-      std::error_code ec;  fs::create_directories( P_( o.get( "--outdir" ) ) , ec );
-      dst = U8_( P_( o.get( "--outdir" ) ) / P_( f ).filename() );
+      dst = dsts[i];
+      if( !dry ){ std::error_code ec;  fs::create_directories( P_( dst ).parent_path() , ec ); }
     } else dst = f;
     try {
       const bool m = is_mi3d_( f );
@@ -372,6 +517,7 @@ static int anonymize_( const Args &a ){
       for( const auto &c : C ) moved[c.key + "  " + where_( c.from ) + " -> " + where_( c.to )]++;
       nf++;
     } catch( const Error &e ){ err_( "FAIL  " + f + ": [" + e.id + "] " + e.what() + "\n" );  rc = 1; }
+      catch( const std::exception &e ){ err_( "FAIL  " + f + ": " + e.what() + "\n" );  rc = 1; }   // FM122: el lote sigue
   }
   if( files.size() > 1 ){
     out_( "\ni3dtool anonymize: " + std::to_string( nf ) + " of " + std::to_string( files.size() ) + " files; changes by key (stacks):\n" );
@@ -416,6 +562,7 @@ static int audit_( const Args &a ){
         else out_( "  " + k.first + "  visible -> " + where_( k.second.second ) + ( m ? "  (" + std::to_string( k.second.first ) + " stacks)" : "" ) + "\n" );
       }
     } catch( const Error &e ){ err_( "FAIL  " + f + ": [" + e.id + "] " + e.what() + "\n" );  rc = 1; }
+      catch( const std::exception &e ){ err_( "FAIL  " + f + ": " + e.what() + "\n" );  rc = 1; }
   }
   if( !tsv ){
     out_( "\ni3dtool audit: " + std::to_string( exposed ) + " of " + std::to_string( nfiles ) + " files show what the profile would hide or remove" +
@@ -442,12 +589,16 @@ static void usage_(){
     "  i3dtool append    F.mi3d A.i3d [...] [--comment C]            at the end of an existing one (created if missing)\n"
     "  i3dtool remove    F.mi3d N [N ...] [--compact [--renumber]]   take members out (they become holes)\n"
     "  i3dtool compact   F.mi3d [--renumber]                         drop unreferenced bytes (and the holes)\n"
-    "  i3dtool extract   F.mi3d [N ...] [--outdir D]                 members to separate .i3d files\n"
+    "  i3dtool extract   F.mi3d [N ...] [--outdir D] [--lazy-keep]   members to separate .i3d files\n"
     "  i3dtool dump      F [--member N] [--no-hidden]                the header as text, and its hidden part\n"
-    "  i3dtool verify    F|DIR [...]                                 read everything: data, thumbnail, crc\n"
+    "  i3dtool verify    F|DIR [...]                                 read everything: data, thumbnail, crc, headercrc\n"
+    "  i3dtool reseal    F|DIR [...]                                 redo the headercrc of a header edited by hand\n"
     "  i3dtool rewrite   F.i3d (--i3db | --text) [-o OUT]            the whole header obfuscated (I3Db) or as text\n"
-    "  i3dtool anonymize -p PROFILE F|DIR [...] (-o OUT | --outdir D | --in-place | --dry-run) [-v]\n"
-    "                    move info.* to the visible or the hidden part, or remove them; data untouched\n"
+    "  i3dtool anonymize -p PROFILE F|DIR [...] (-o OUT | --outdir D [--overwrite] | --in-place | --dry-run) [-v]\n"
+    "                    move info.* to the visible or the hidden part, or remove them; data untouched;\n"
+    "                    --outdir keeps the path inside each folder given, and writes nothing if two\n"
+    "                    files would go to the same name or a name there already exists (with\n"
+    "                    --overwrite, an existing name is replaced; two to the same name still fail)\n"
     "  i3dtool audit     -p PROFILE F|DIR [...] [--tsv]              what is visible that the profile would hide\n"
     "  i3dtool profile   [e11]                                       print the built-in DICOM PS3.15 E.1-1 profile\n"
     "\n"
@@ -470,6 +621,7 @@ static int run_( const Args &all ){
     if( cmd == "extract" ) return extract_( a );
     if( cmd == "dump" ) return dump_( a );
     if( cmd == "verify" ) return verify_( a );
+    if( cmd == "reseal" ) return reseal_( a );
     if( cmd == "rewrite" ) return rewrite_( a );
     if( cmd == "anonymize" ) return anonymize_( a );
     if( cmd == "audit" ) return audit_( a );

@@ -12,6 +12,11 @@ function R = read_I3D( fname , varargin )
 %   R.filename            el fichero
 %   R.X R.Y R.Z R.T       las rejillas, columnas
 %   R.SpatialTransform    la 4x4
+%   R.registration        (si el fichero lo lleva; 2026-12-01, la auditoria DF104, SPEC 3.3) el
+%                         corregistro: .target, el texto (a que se corregistra), y
+%                         .transformation, la 4x4 que lleva esta imagen hacia el target; cada
+%                         campo solo si su clave esta. No se aplica: mundo_target =
+%                         Reg_mi3d * Reg_i3d * SpatialTransform * [x;y;z;1]
 %   R.data                el volumen, en su clase: [ I J K T canales... ]
 %   R.thumbnail           uint8 {filas cols 1 frames} gris o {filas cols 3 frames} RGB; [] si no hay
 %   R.INFO                info.a.b = ... -> R.INFO.a.b, visibles y ocultas:
@@ -19,6 +24,10 @@ function R = read_I3D( fname , varargin )
 %                           planes.* y series.* con una fila por plano -> [nK nT] (los textos,
 %                           cell aunque sea un plano), y su planeIdx: {data(:,:,k,t)} [nK nT]
 %                           las $VARIABLES$ ($DICOMDIR$...) ya sustituidas
+%
+% La cabecera en texto lleva su suma de comprobacion, headercrc (SPEC 2): si no cuadra, el
+% fichero se lee igual, con el aviso read_I3D:headerCRC (si se edito a mano a proposito:
+% 'i3dtool reseal FILE', o borrar la linea headercrc).
 %
 % Un info.* que no se puede leer (cita una variable que no existe, o un $ suelto
 % de un fichero antiguo) es un aviso, y no se devuelve.
@@ -41,6 +50,11 @@ function R = read_I3D( fname , varargin )
     error( [ 'read_I3D:' calllib( 'i3d' , 'i3d_last_error_id' , [] ) ] , '%s' , calllib( 'i3d' , 'i3d_last_error' , [] ) );
   end
   CLEAN = onCleanup( @() calllib( 'i3d' , 'i3d_close' , h ) );
+  % la headercrc (2026-11-30, la auditoria FM115): si la cabecera en texto no cuadra con ella,
+  % se lee IGUAL y se avisa (alguien la cambio despues de escribirla: a mano, o un disco)
+  if calllib( 'i3d' , 'i3d_header_crc' , h ) < 0
+    warning( 'read_I3D:headerCRC' , '%s' , calllib( 'i3d' , 'i3d_header_crc_message' , h ) );
+  end
 
   calli3d = @( api , varargin ) calllib( 'i3d' , [ 'i3d_' , api ] , h , varargin{:} );   % todas llevan el fichero delante
   chk     = @( rc ) chk_( rc , h );
@@ -62,11 +76,20 @@ function R = read_I3D( fname , varargin )
 
   [ rc , ~ , M ] = calli3d( 'transform' , zeros( 1 , 16 ) );  chk( rc );
   R.SpatialTransform = reshape( M , 4 , 4 ).';                     % viene POR FILAS
+  % el corregistro, si lo lleva (DF104): registration.target y registration.transformation
+  rh = calli3d( 'registration_has' );
+  if rh > 0
+    G = struct();
+    if bitand( rh , 1 ), G.target = calli3d( 'registration_target' ); end
+    if bitand( rh , 2 ), [ rc , ~ , M ] = calli3d( 'registration_transformation' , zeros( 1 , 16 ) );  chk( rc );  G.transformation = reshape( M , 4 , 4 ).'; end
+    R.registration = G;
+  end
 
   % data. calllib devuelve un buffer [filas, resto]: se le da la forma con reshape
   [ rc , ~ , nd , siz ] = calli3d( 'data_shape' , 0 , zeros( 1 , 16 , 'int64' ) );  chk( rc );
   siz = double( siz(1:nd) );  siz(end+1:4) = 1;                    % [ I J K T canales... ]
   type = calli3d( 'data_type' );
+  islog = strcmp( type , 'logical' );  if islog, type = 'uint8'; end   % logical: bytes 0/1 (2026-11-30, la auditoria DF112)
   switch DATA
     case 'all'
       [ rc , ~ , R.data ] = calli3d( 'read_data' , zeros( prod( siz ) , 1 , type ) , calli3d( 'data_bytes' ) );  chk( rc );
@@ -78,6 +101,7 @@ function R = read_I3D( fname , varargin )
     case 'none'
       R.data = [];
   end
+  if islog, R.data = logical( R.data ); end
   nK = siz(3);  nT = numel( R.T );
 
   % thumbnail
@@ -98,6 +122,11 @@ function R = read_I3D( fname , varargin )
       case 'numbers', [ rc , ~ , v ] = calli3d( 'info_numbers' , i , zeros( 1 , n ) , n );  chk( rc );
       case 'text',    v = arrayfun( @( j ) calli3d( 'info_text' , i , j ) , 0:n-1 , 'un' , 0 );  if n == 1, v = v{1}; end
       case 'other',   v = calli3d( 'info_text' , i , 0 );
+                      if startsWith( v , '{"vr":"' )                  % JSON de DICOM (SPEC 7.1): la variable de dicominfo
+                        try, v = dcmjsondecode( v ); catch E, warning( 'read_I3D:json' , 'info.%s left as text: %s' , key , E.message ); end
+                      elseif startsWith( v , '{"matlab":"' )          % un valor de MATLAB con su clase y su forma (write_I3D, MI106)
+                        try, v = mdec_( jsondecode( v ) ); catch E, warning( 'read_I3D:json' , 'info.%s left as text: %s' , key , E.message ); end
+                      end
       case 'error',   warning( 'read_I3D:info' , 'info.%s not read: %s' , key , calli3d( 'last_error' ) );  continue;
     end
     if startsWith( key , { 'planes.' , 'series.' } ) && n == nK*nT              % una fila por plano, k la mas rapida
@@ -120,6 +149,56 @@ function R = read_I3D( fname , varargin )
   if isfield( R.INFO , 'planes' ) && isstruct( R.INFO.planes ), R.INFO.planes.planeIdx = planeIdx; end
 
   clearvars('CLEAN');
+end
+
+
+function v = mdec_( S )
+%MDEC_  (2026-11-30, la auditoria MI106) lo que escribe menc_ de write_I3D, ya pasado por
+% jsondecode: {"matlab":clase,"size":[...],"value":...} -> el valor, identico
+  c = S.matlab;  sz = double( S.size(:).' );  if isscalar( sz ), sz(2) = 1; end
+  switch c
+    case { 'double' , 'single' , 'int8' , 'uint8' , 'int16' , 'uint16' , 'int32' , 'uint32' , 'int64' , 'uint64' , 'logical' }
+      v = nums_( S.value , c );
+      if isfield( S , 'imag' ), v = complex( v , nums_( S.imag , c ) ); end
+      v = reshape( v , sz );
+    case 'char'
+      v = reshape( char( S.value ) , sz );
+    case 'string'
+      t = S.value;  if ~iscell( t ), t = cellstr( t ); end
+      v = reshape( string( t ) , sz );
+    case 'cell'
+      t = items_( S.value );
+      v = reshape( cellfun( @mdec_ , t , 'un' , 0 ) , sz );
+    case 'struct'
+      f = S.fields;  if ischar( f ), f = { f }; end
+      if isempty( f ), f = {}; end
+      t = items_( S.value );
+      v = repmat( cell2struct( cell( numel( f ) , 1 ) , f(:) , 1 ) , 1 , numel( t ) );
+      for e = 1:numel( t )
+        for q = 1:numel( f ), v(e).( f{q} ) = mdec_( t{e}.( f{q} ) ); end
+      end
+      v = reshape( v , sz );
+    otherwise
+      error( 'read_I3D:json' , 'unknown MATLAB class ''%s''' , c );
+  end
+end
+
+function x = nums_( s , c )
+%NUMS_  un texto de numeros separados por blancos -> columna de clase C, exacta (int64 / uint64
+% con %ld / %lu, sin pasar por double)
+  switch c
+    case 'int64',  x = sscanf( s , '%ld' );
+    case 'uint64', x = sscanf( s , '%lu' );
+    case 'logical', x = logical( sscanf( s , '%f' ) );
+    otherwise,     x = cast( sscanf( s , '%f' ) , c );
+  end
+  if isempty( x ), if strcmp( c , 'logical' ), x = false( 0 , 1 ); else, x = zeros( 0 , 1 , c ); end; end
+end
+
+function t = items_( a )
+%ITEMS_  los elementos de un array JSON de objetos (jsondecode da un struct array si todos tienen
+% los mismos campos, o un cell), en un cell fila
+  if isempty( a ), t = {}; elseif iscell( a ), t = a(:).'; else, t = num2cell( a(:).' ); end
 end
 
 

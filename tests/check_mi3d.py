@@ -253,7 +253,8 @@ def lazy():
     os.makedirs(os.path.join(TMP, 'dcm'), exist_ok=True)
     ds.save_as(os.path.join(TMP, 'dcm', 'a.dcm'), enforce_file_format=True)
     m = ('I3D\nX = 0.0 : 1.0 : 5.0\nY = 0.0 : 1.0 : 4.0\nZ = 0.0\nT = 0.0\n'
-         'data = <dicom uint16 "dcm/a.dcm">\n---\n').encode()
+         '$DICOMDIR$ = "."\n'      # SPEC 4 (2026-11-30, DF127): $DICOMDIR$, relativo al contenedor
+         'data = <dicom uint16 "$DICOMDIR$/dcm/a.dcm">\n---\n').encode()
     p = put('lazy.mi3d', mi3d([(1, R[0]), (2, m)]))
     want = v.T.reshape(ni, nj, 1, 1)
     got = []

@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <PlatformTarget>x64</PlatformTarget>
+    <AssemblyName>MI3DEditor</AssemblyName>
+    <RootNamespace>MI3DEditor</RootNamespace>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- la libreria (I3DFile, MI3DFile, MI3DEdit) y, con ella, i3d.dll y mi3d.dll junto al .exe -->
+    <ProjectReference Include="..\I3D\I3D.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- el visor y el navegador del I3D explorer, ENLAZADOS (una sola copia del codigo):
+         el stack y su geometria, la imagen con ventana/nivel, las cajas en el espacio
+         del paciente y los planos con sus colores -->
+    <Compile Include="..\I3DExplorer\Model.cs" Link="Shared\Model.cs" />
+    <Compile Include="..\I3DExplorer\ImageView.cs" Link="Shared\ImageView.cs" />
+    <Compile Include="..\I3DExplorer\Navigator.cs" Link="Shared\Navigator.cs" />
+    <Compile Include="..\I3DExplorer\Planes.cs" Link="Shared\Planes.cs" />
+    <Compile Include="..\I3DExplorer\PlaneClouds.cs" Link="Shared\PlaneClouds.cs" />
+  </ItemGroup>
+
+</Project>

@@ -9,6 +9,11 @@
 # Generated from a transcription of Table E.1-1 (innolitics/dicom-standard,
 # confidentiality_profile_attributes.json) with the DICOM keywords of pydicom;
 # the comment of each line: its tag and its action in the Basic Profile.
+#
+# SeriesDescription and StudyDescription are KEPT (Ernesto, 2026-11-30, the audit FM101):
+# this project does not anonymize them. They are also in the comment of the first line
+# of each .i3d and in the tags of a .mi3d, which a profile that hides or removes them
+# clears too (i3dtool anonymize).
 
 # ---- what write_I3D / DICOMstack add, that carries identifiers or dates
 hidden   involvedSeries               # series description, date, time and UID
@@ -520,7 +525,7 @@ hidden   SelectorUNValue                                               # (0072,0
 hidden   SelectorURValue                                               # (0072,0071) D
 hidden   SelectorUTValue                                               # (0072,0070) D
 hidden   SeriesDate                                                    # (0008,0021) X/D
-hidden   SeriesDescription                                             # (0008,103E) X
+keep     SeriesDescription                                             # (0008,103E) X -- NOT anonymized in this project (2026-11-30, FM101)
 hidden   SeriesInstanceUID                                             # (0020,000E) U
 hidden   SeriesTime                                                    # (0008,0031) X/D
 hidden   ServiceEpisodeDescription                                     # (0038,0062) X
@@ -562,7 +567,7 @@ hidden   StudyComments                                                 # (0032,4
 hidden   StudyCompletionDate                                           # (0032,1050) X
 hidden   StudyCompletionTime                                           # (0032,1051) X
 hidden   StudyDate                                                     # (0008,0020) Z
-hidden   StudyDescription                                              # (0008,1030) X
+keep     StudyDescription                                              # (0008,1030) X -- NOT anonymized in this project (2026-11-30, FM101)
 hidden   StudyID                                                       # (0020,0010) Z
 hidden   StudyIDIssuer                                                 # (0032,0012) X
 hidden   StudyInstanceUID                                              # (0020,000D) U

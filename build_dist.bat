@@ -13,15 +13,30 @@ rem   dist\I3DShell\                miniaturas y vista previa en el Explorador d
 rem                                 Install.cmd / Uninstall.cmd (este usuario, sin administrador)
 rem   dist\UTILIDADES.html          el manual de todas ellas
 rem
+rem   dist\convert_to_MI3D.manifest.txt   lo que el .exe lleva de mTools: hash, bytes, fecha, ruta
+rem
 rem   build_dist                    todo menos convert_to_MI3D.exe (se deja el que haya en dist\)
 rem   build_dist matlab             tambien convert_to_MI3D.exe, con build_convert en MATLAB: el
-rem                                 matlab del PATH o el de I3D_MATLAB (y DICOMstack en su path)
+rem                                 matlab del PATH o el de I3D_MATLAB (y DICOMstack en su path),
+rem                                 con un prefdir vacio (MATLAB_PREFDIR). Si lo que mete de mTools
+rem                                 incluye copias de trabajo (libraries\scratch\), build_convert
+rem                                 se NIEGA (build_convert:scratch) salvo con:
+rem   build_dist matlab scratch     lo mismo, aceptando las copias de scratch\ (quedan en el
+rem                                 manifiesto, y -version del .exe las lista)
+rem   build_dist check              solo la comprobacion de abajo, sin compilar nada
+rem
+rem AL FINAL, SIEMPRE, build_dist_check.ps1 (2026-11-27, la auditoria MI12): dist\ igual a sus
+rem fuentes (hash de cada fichero copiado; cpp\build, preview\build y los .exe de .NET no mas
+rem viejos que sus fuentes; convert_to_MI3D.exe no mas viejo que matlab\, y los ficheros de su
+rem manifiesto sin cambios). Si no, "NOT coherent", la lista, y codigo 1: antes acababa en "ok"
+rem y 0 aunque avisara.
 rem
 rem El dotnet: el del PATH con el SDK 8, o el de la variable DOTNET (p.ej.
 rem set DOTNET=%LOCALAPPDATA%\dotnet-sdk8\dotnet.exe).
 setlocal
 cd /d "%~dp0"
 set DIST=%~dp0dist
+if /i "%1"=="check" goto check
 if "%DOTNET%"=="" set DOTNET=dotnet
 if exist "%LOCALAPPDATA%\dotnet-sdk8\dotnet.exe" if "%DOTNET%"=="dotnet" set DOTNET=%LOCALAPPDATA%\dotnet-sdk8\dotnet.exe
 
@@ -36,8 +51,8 @@ if not exist "%DIST%" mkdir "%DIST%"
 if not exist "%DIST%\profiles" mkdir "%DIST%\profiles"
 if not exist "%DIST%\I3DShell" mkdir "%DIST%\I3DShell"
 
-echo ==== .NET: I3DExplorer.exe, I3DAnonymizer.exe (un .exe cada uno; las DLL nativas, al lado)
-for %%p in (I3DExplorer I3DAnonymizer) do (
+echo ==== .NET: I3DExplorer.exe, I3DAnonymizer.exe, MI3DEditor.exe (un .exe cada uno; las DLL nativas, al lado)
+for %%p in (I3DExplorer I3DAnonymizer MI3DEditor) do (
   "%DOTNET%" publish csharp\%%p -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -o "%DIST%" --nologo -v q || ( echo build_dist: dotnet publish %%p failed & exit /b 1 )
 )
 
@@ -56,9 +71,26 @@ for %%f in (I3D.Net.dll I3D.Net.pdb) do if exist "%DIST%\%%f" del "%DIST%\%%f"
 if /i not "%1"=="matlab" goto nomatlab
 echo ==== convert_to_MI3D.exe (MATLAB)
 if "%I3D_MATLAB%"=="" set I3D_MATLAB=matlab
-"%I3D_MATLAB%" -batch "cd('%~dp0matlab'); build_convert" || ( echo build_dist: build_convert failed & exit /b 1 )
+rem un prefdir LIMPIO: mcc mete el prefdir entero en el .exe (matlab.prf, con los ficheros
+rem recientes del editor...), y build_convert se niega a compilar sin MATLAB_PREFDIR
+set MATLAB_PREFDIR=%TEMP%\i3d_build_prefs_%RANDOM%%RANDOM%
+if exist "%MATLAB_PREFDIR%" rmdir /s /q "%MATLAB_PREFDIR%"
+mkdir "%MATLAB_PREFDIR%"
+rem LA CARPETA, POR UNA VARIABLE DE ENTORNO Y NO DENTRO DEL -batch (2026-11-27, la auditoria
+rem MI24): una ruta con apostrofo ('C:\it's repo') rompia la cadena de MATLAB ("Invalid
+rem expression"). getenv la devuelve tal cual, sin comillas que escapar
+set I3D_SRC=%~dp0matlab
+set I3D_ARGS=
+if /i "%2"=="scratch" set I3D_ARGS='','','Scratch',true
+"%I3D_MATLAB%" -singleCompThread -batch "cd(getenv('I3D_SRC')); build_convert(%I3D_ARGS%)"
+set RC=%ERRORLEVEL%
+rmdir /s /q "%MATLAB_PREFDIR%"
+set MATLAB_PREFDIR=
+if not "%RC%"=="0" ( echo build_dist: build_convert failed & exit /b 1 )
 :nomatlab
-if not exist "%DIST%\convert_to_MI3D.exe" echo build_dist: warning: no dist\convert_to_MI3D.exe -- run "build_dist matlab"
-
-echo build_dist: ok
+:check
+rem dist\ contra sus fuentes (build_dist_check.ps1): codigo 1 si algo no casa (MI12). La
+rem comprobacion de un convert_to_MI3D.exe viejo (la auditoria M3) esta ahora ahi dentro
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0build_dist_check.ps1"
+if errorlevel 1 exit /b 1
 dir /b "%DIST%"

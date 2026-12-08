@@ -11,7 +11,8 @@ MDLL = os.path.join(_here, '..', 'cpp', 'build', 'mi3d.dll')
 
 NP = {'int8': np.int8, 'uint8': np.uint8, 'int16': np.int16, 'uint16': np.uint16,
       'int32': np.int32, 'uint32': np.uint32, 'int64': np.int64, 'uint64': np.uint64,
-      'single': np.float32, 'double': np.float64}
+      'single': np.float32, 'double': np.float64,
+      'logical': np.bool_}                     # logical (2026-11-30, DF112): bytes 0/1
 
 class I3DCError(Exception):
     def __init__(self, ident, msg): super().__init__(f'[{ident}] {msg}'); self.ident = ident
@@ -39,6 +40,9 @@ def _lib():
     L.i3d_entry_count.argtypes = [C.c_void_p]
     L.i3d_entry.argtypes = [C.c_void_p, C.c_int] + P3
     L.i3d_header.restype = C.c_char_p;          L.i3d_header.argtypes = [C.c_void_p]
+    # la headercrc (2026-11-30, la auditoria FM115): 1 cuadra, 0 no la lleva, -1 no cuadra
+    L.i3d_header_crc.argtypes = [C.c_void_p]
+    L.i3d_header_crc_message.restype = C.c_char_p;  L.i3d_header_crc_message.argtypes = [C.c_void_p]
     # los info.* interpretados por la DLL (SPEC 7)
     L.i3d_info_count.argtypes = [C.c_void_p]
     for f in ('key', 'type'):
@@ -156,6 +160,7 @@ class I3DFile:
                 err[k] = _L.i3d_last_error(self.h).decode('utf-8')
         return I, err
     def header(self): return _L.i3d_header(self.h).decode('utf-8')
+    def header_crc(self): return _L.i3d_header_crc(self.h), _L.i3d_header_crc_message(self.h).decode('utf-8')   # FM115
     def close(self):
         if self.h: _L.i3d_close(self.h); self.h = None
     def __del__(self): self.close()
@@ -182,6 +187,10 @@ class MI3DFile:
         return [tuple(getattr(_M, 'mi3d_entry_' + f)(self.h, e).decode('utf-8') for f in ('key', 'subs', 'value'))
                 for e in range(_M.mi3d_entry_count(self.h))]
     def header(self): return _M.mi3d_header(self.h).decode('utf-8')
+    def header_crc(self):                                          # FM115
+        _M.mi3d_header_crc.argtypes = [C.c_void_p];  _M.mi3d_header_crc_message.argtypes = [C.c_void_p]
+        _M.mi3d_header_crc_message.restype = C.c_char_p
+        return _M.mi3d_header_crc(self.h), _M.mi3d_header_crc_message(self.h).decode('utf-8')
     def member(self, n, variables=None): return I3DFile(self.path, variables, member=n)
     def close(self):
         if self.h: _M.mi3d_close(self.h); self.h = None

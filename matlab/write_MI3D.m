@@ -1,10 +1,22 @@
-function write_MI3D( S , fname , varargin )
+function [ lost , omitted ] = write_MI3D( S , fname , varargin )
 %WRITE_MI3D   escribe un contenedor .mi3d (SPEC 14) con mi3d.dll (calllib), SIN PASAR POR DISCO
 %
 %   write_MI3D( DS(1:10) , fname )            un array de DICOMstacks: un miembro por pila
 %   write_MI3D( { R1 , R2 , R3 } , fname )    structs como la de read_I3D
 %   write_MI3D( { I1 , I2 , I3 } , fname )    I3D con su DICOMstack en I.INFO.DICOMstack
 %   write_MI3D( ... , 'Comment' , c )         la primera linea (sin darla: "mi3d_write <fecha>, K stacks")
+%   write_MI3D( ... , 'Registration' , G )    el corregistro del CONTENEDOR (SPEC 14.1, 3.3; 2026-12-01,
+%                                             la auditoria DF104): G.target (un texto) y/o
+%                                             G.transformation (4x4, la fila 4 = 0 0 0 1), como lo da
+%                                             el tercer resultado de read_MI3D. El de cada miembro va
+%                                             en su R.registration (write_I3D)
+%   lost = write_MI3D( ... )                  y lo que NO quedo en el fichero: un cell de textos,
+%                                             'member N: <el LOST de write_I3D, o lo que la
+%                                             DLL rechazo>' (2026-11-27, la auditoria MI14:
+%                                             antes eran solo avisos, que nadie contaba)
+%   [ lost , omitted ] = write_MI3D( ... )    y lo que se dejo fuera A PROPOSITO (el OMITTED
+%                                             de write_I3D, 'member N: ...'; 2026-11-30, la
+%                                             auditoria MI105): no es un fallo
 %
 % Cada miembro es EXACTAMENTE el .i3d que escribiria write_I3D (la misma
 % conversion a R y las mismas llamadas, sobre el escritor de mi3d.dll), pero se
@@ -39,23 +51,46 @@ function write_MI3D( S , fname , varargin )
     error( 'write_MI3D:input' , 'An array of DICOMstacks, or a cell of DICOMstacks, I3D or structs like the one of read_I3D, was expected.' );
   end
   if isempty( S ), error( 'write_MI3D:input' , 'No stacks to write.' ); end
-  if mod( numel( varargin ) , 2 ), error( 'write_MI3D:input' , 'Options go in pairs: ''Comment'' , c.' ); end
-  COMMENT = '';
+  if mod( numel( varargin ) , 2 ), error( 'write_MI3D:input' , 'Options go in pairs: ''Comment'' , c; ''Registration'' , G.' ); end
+  COMMENT = '';  REG = [];
   for o = 1:2:numel( varargin )
     switch lower( varargin{o} )
-      case 'comment', COMMENT = varargin{o+1};
-      otherwise,      error( 'write_MI3D:input' , 'Unknown option ''%s'' (Comment).' , varargin{o} );
+      case 'comment',      COMMENT = varargin{o+1};
+      case 'registration', REG = varargin{o+1};
+      otherwise,           error( 'write_MI3D:input' , 'Unknown option ''%s'' (Comment, Registration).' , varargin{o} );
+    end
+  end
+  % el corregistro del contenedor (DF104), comprobado antes de escribir nada
+  if ~isempty( REG )
+    if ~isstruct( REG ) || ~isscalar( REG ) || ~all( ismember( fieldnames( REG ) , { 'target' , 'transformation' } ) )
+      error( 'write_MI3D:input' , '''Registration'' is a struct with .target (a text) and/or .transformation (4x4).' );
+    end
+    if isfield( REG , 'target' ) && ~( ( ischar( REG.target ) && ( isrow( REG.target ) || isempty( REG.target ) ) ) || ( isstring( REG.target ) && isscalar( REG.target ) ) )
+      error( 'write_MI3D:input' , '''Registration'': .target is a text.' );
+    end
+    if isfield( REG , 'transformation' )
+      M = REG.transformation;
+      if ~isnumeric( M ) || ~isreal( M ) || ~isequal( size( M ) , [ 4 4 ] ) || ~all( isfinite( M(:) ) ) || ~isequal( double( M(4,:) ) , [ 0 0 0 1 ] )
+        error( 'write_MI3D:input' , '''Registration'': .transformation is a 4x4 of finite numbers whose 4th row is 0 0 0 1.' );
+      end
     end
   end
 
   loadMI3Dlibrary();
   mi3dnew = calllib( 'mi3d' , 'mi3d_new' );  CLEAN = onCleanup( @() calllib( 'mi3d' , 'mi3d_free' , mi3dnew ) );
-  callmi3d = @(api,varargin) chk_( calllib( 'mi3d' , ['mi3d_',api] , mi3dnew , varargin{:} ) , mi3dnew , api );   % un rc ~= 0: error (add_*: aviso)
+  LOG = containers.Map( 'KeyType' , 'double' , 'ValueType' , 'any' );   % lo que chk_ avisa (add_*): un handle
+  callmi3d = @(api,varargin) chk_( calllib( 'mi3d' , ['mi3d_',api] , mi3dnew , varargin{:} ) , mi3dnew , api , LOG );   % un rc ~= 0: error (add_*: aviso)
 
   if ~isempty( COMMENT ), callmi3d( 'set_option' , 'Comment' , COMMENT ); end
-  rows = cell( 1 , numel( S ) );
+  if ~isempty( REG ) && isfield( REG , 'target' ), callmi3d( 'set_container_registration_target' , char( REG.target ) ); end
+  if ~isempty( REG ) && isfield( REG , 'transformation' ), callmi3d( 'set_container_registration_transformation' , reshape( double( REG.transformation ).' , 1 , [] ) ); end   % POR FILAS
+  rows = cell( 1 , numel( S ) );  lost = {};  omitted = {};
   for s = 1:numel( S )
-    R = write_I3D( S{s} , callmi3d );                     % mi3d_add_stack y las mismas llamadas que un .i3d
+    n0 = LOG.Count;
+    [ R , L , O ] = write_I3D( S{s} , callmi3d );         % mi3d_add_stack y las mismas llamadas que un .i3d
+    omitted = [ omitted , cellfun( @( x ) sprintf( 'member %d: %s' , s , x ) , O , 'un' , 0 ) ]; %#ok<AGROW>
+    for q = n0+1:LOG.Count, L{end+1} = LOG( q ); end      %#ok<AGROW> los add_* rechazados de ESTE miembro
+    lost = [ lost , cellfun( @( x ) sprintf( 'member %d: %s' , s , x ) , L , 'un' , 0 ) ]; %#ok<AGROW>
     rows{s} = series_( R );  clear R                      % sus series, para su nota
   end
   [ head , notes ] = notes_( rows );                      % las notas: las series de cada miembro
@@ -134,12 +169,14 @@ function loadMI3Dlibrary()
 end
 
 
-function chk_( rc , m , api )
+function chk_( rc , m , api , LOG )
 %CHK_  lo que devuelve una funcion de mi3d.dll: 0 bien; si no, su mensaje. Un info.* que
-% no se puede escribir es un aviso (el miembro sale sin el); lo demas, un error
+% no se puede escribir es un aviso (el miembro sale sin el), y queda en LOG (para
+% LOST); lo demas, un error
   if rc == 0, return; end
   msg = calllib( 'mi3d' , 'mi3d_wlast_error' , m );
   if strncmp( api , 'add_' , 4 ) && ~strcmp( api , 'add_stack' )
+    LOG( LOG.Count + 1 ) = sprintf( 'mi3d_%s: %s' , api , msg );
     warning( 'write_MI3D:skipped' , 'mi3d_%s: %s' , api , msg );
   else
     error( [ 'write_MI3D:' calllib( 'mi3d' , 'mi3d_wlast_error_id' , m ) ] , 'mi3d_%s: %s' , api , msg );

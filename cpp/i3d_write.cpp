@@ -19,6 +19,10 @@
 #include <algorithm>
 #include <filesystem>
 #include <set>
+#include <charconv>
+#include <atomic>
+#include <thread>
+#include <chrono>
 
 #include <zlib.h>
 #include <charls/charls.h>
@@ -26,6 +30,11 @@
 
 #ifdef _WIN32
 #include <process.h>
+#include <wchar.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #define I3D_GETPID _getpid
 #else
 #include <unistd.h>
@@ -37,23 +46,35 @@ namespace i3d {
 static std::filesystem::path u8p( const std::string &s ){ return detail::fs_path( s ); }
 
 // ====================================================================== numeros
-// La forma mas corta que, leida de vuelta, da EXACTAMENTE el mismo double: se
-// prueba %.15g, %.16g y %.17g (desde %.1g un subnormal) y se queda la primera que
-// vuelve. Y la regla de SPEC 2: un valor entero lleva ".0". (Era i3d_num2str.m,
-// MEDIDO contra Python en tests/check_num2str)
+// La forma mas corta que, leida de vuelta, da EXACTAMENTE el mismo double, escrita
+// como Python repr (SPEC 2): fija si el exponente decimal esta en -4..15, cientifica
+// ('1e+16', '1.5e-07') si no. Y la regla de SPEC 2: un valor entero lleva ".0".
+// Desde 2026-11-30 (la auditoria FM117 e) las cifras las da std::to_chars, la forma mas
+// corta de verdad: antes se probaba %.15g, %.16g y %.17g, y en algunas potencias de 2
+// salia una cifra de mas (2^-1017: '7.1202363472230444e-307', Python '7.120236347223045e-307')
 std::string num2str( double x ){
   if( std::isnan( x ) ) return "nan";
   if( std::isinf( x ) ) return x > 0 ? "inf" : "-inf";
   if( x == 0 ) return std::signbit( x ) ? "-0.0" : "0.0";
   char b[64];
-  const int p0 = std::fabs( x ) < 2.2250738585072014e-308 ? 1 : 15;
-  for( int p = p0 ; p <= 17 ; p++ ){
-    std::snprintf( b , sizeof b , "%.*g" , p , x );
-    if( std::strtod( b , nullptr ) == x ) break;
+  const auto r = std::to_chars( b , b + sizeof b , x , std::chars_format::scientific );   // d.ddde+XX, la mas corta exacta
+  std::string s( b , r.ptr );
+  const bool neg = s[0] == '-';  if( neg ) s.erase( 0 , 1 );
+  const size_t ep = s.find( 'e' );
+  const int e = std::atoi( s.c_str() + ep + 1 );
+  std::string dig;  for( size_t i = 0 ; i < ep ; i++ ) if( s[i] != '.' ) dig += s[i];
+  const int n = (int)dig.size();
+  std::string o;
+  if( e >= -4 && e < 16 ){
+    if( e >= n - 1 )  o = dig + std::string( (size_t)( e - ( n - 1 ) ) , '0' ) + ".0";
+    else if( e >= 0 ) o = dig.substr( 0 , (size_t)e + 1 ) + "." + dig.substr( (size_t)e + 1 );
+    else              o = "0." + std::string( (size_t)( -e - 1 ) , '0' ) + dig;
+  } else {
+    o = dig.substr( 0 , 1 );  if( n > 1 ) o += "." + dig.substr( 1 );
+    char eb[16];  std::snprintf( eb , sizeof eb , "e%c%02d" , e < 0 ? '-' : '+' , e < 0 ? -e : e );
+    o += eb;
   }
-  std::string s( b );
-  if( s.find( '.' ) == std::string::npos && s.find( 'e' ) == std::string::npos ) s += ".0";
-  return s;
+  return neg ? "-" + o : o;
 }
 
 static std::string fmtg( double x , int p ){ char b[64];  std::snprintf( b , sizeof b , "%.*g" , p , x );  return b; }
@@ -77,10 +98,12 @@ static uint32_t crc32_( const uint8_t *p , size_t n ){
   return (uint32_t)c;
 }
 
-// un flujo zlib (RFC 1950), nivel 9: lo de java.util.zip.Deflater(9)
-static std::vector<uint8_t> deflate_( const uint8_t *p , size_t n ){
+// un flujo zlib (RFC 1950), nivel 9 (lo de java.util.zip.Deflater(9)) para las cabeceras;
+// los bloques de data, nivel 6 (2026-11-30, la auditoria DF111: el 9 es mas lento y apenas
+// comprime mas)
+static std::vector<uint8_t> deflate_( const uint8_t *p , size_t n , int level = 9 ){
   z_stream zs{};
-  if( deflateInit( &zs , 9 ) != Z_OK ) throw Error( "internal" , "deflateInit failed" );
+  if( deflateInit( &zs , level ) != Z_OK ) throw Error( "internal" , "deflateInit failed" );
   std::vector<uint8_t> out;
   std::vector<uint8_t> chunk( 1 << 20 );
   size_t q = 0;
@@ -114,10 +137,11 @@ static std::vector<uint8_t> hide_( const std::string &text , uint32_t seed , uin
 static const uint32_t I3DB_SEED = 0x49334462u , I3DB_MULT = 0x5C2D8F1Bu;     // "I3Db"
 static const uint32_t HIDD_SEED = 0x68696464u , HIDD_MULT = 0x7A3F5C29u;     // "hidd"
 
-// la cabecera I3Db: "I3Db" | L (uint64 LE) | lo oculto
+// la cabecera I3Db: "I3Db01" | L (uint64 LE) | lo oculto (la version en la firma desde
+// 2026-11-30, la auditoria DF102; antes "I3Db" | L | ...)
 static std::vector<uint8_t> i3db_( const std::string &text ){
   std::vector<uint8_t> h = hide_( text , I3DB_SEED , I3DB_MULT );
-  std::vector<uint8_t> B = { 'I' , '3' , 'D' , 'b' };
+  std::vector<uint8_t> B = { 'I' , '3' , 'D' , 'b' , '0' , '1' };
   uint64_t L = h.size();
   for( int b = 0 ; b < 8 ; b++ ) B.push_back( (uint8_t)( L >> ( 8 * b ) ) );
   B.insert( B.end() , h.begin() , h.end() );
@@ -125,22 +149,42 @@ static std::vector<uint8_t> i3db_( const std::string &text ){
 }
 
 // JPEG-LS sin perdida de UNA imagen ni x rows de un componente (SPEC 4): la x es
-// la i. Un tipo con signo, desplazado 2^(bits-1) (un XOR del bit alto)
-static std::vector<uint8_t> jpegls_( std::vector<uint8_t> src , Type t , int64_t ni , int64_t rows ){
+// la i. Un tipo con signo, desplazado 2^(bits-1) (un XOR del bit alto), en una copia: src
+// queda como estaba, por si hay que escribir el bloque en zlib (DF110). Si CharLS no puede
+// (con la holgura de abajo), devuelve false y 'why' dice por que (2026-12-01, la auditoria
+// DF110: antes era el error jpeglsEncode y el fichero no se escribia)
+static bool jpegls_( const std::vector<uint8_t> &src0 , Type t , int64_t ni , int64_t rows , std::vector<uint8_t> &out , std::string &why ){
   const int bits = (int)type_size( t ) * 8;
-  if( t == Type::int8 ) for( auto &x : src ) x ^= 0x80;
-  if( t == Type::int16 ) for( size_t p = 1 ; p < src.size() ; p += 2 ) src[p] ^= 0x80;
-  try {
-    charls::frame_info fi{ (uint32_t)ni , (uint32_t)rows , bits , 1 };
-    charls::jpegls_encoder enc;
-    enc.frame_info( fi );                                  // NEAR = 0: sin perdida
-    std::vector<uint8_t> B( enc.estimated_destination_size() );
-    enc.destination( B );
-    const size_t n = enc.encode( src );
-    B.resize( n );
-    return B;
-  } catch( const std::exception &e ){
-    throw Error( "internal" , std::string( "CharLS: " ) + e.what() );
+  std::vector<uint8_t> sgn;
+  if( t == Type::int8 || t == Type::int16 ){
+    sgn = src0;
+    if( t == Type::int8 ) for( auto &x : sgn ) x ^= 0x80;
+    else for( size_t p = 1 ; p < sgn.size() ; p += 2 ) sgn[p] ^= 0x80;
+  }
+  const std::vector<uint8_t> &src = sgn.empty() ? src0 : sgn;
+  // EL DESTINO, CON HOLGURA (2026-11-30, la auditoria FM102): estimated_destination_size()
+  // es el tamano crudo mas 1 kB, y un ruido de todo el rango (que JPEG-LS expande) no
+  // cabia: 'CharLS: The destination buffer is too small'. El crudo + 20 % + 64 kB, y si aun
+  // asi no cabe, el doble
+  size_t cap = src.size() + src.size() / 5 + 65536;
+  for( int attempt = 0 ;; attempt++ ){
+    try {
+      charls::frame_info fi{ (uint32_t)ni , (uint32_t)rows , bits , 1 };
+      charls::jpegls_encoder enc;
+      enc.frame_info( fi );                                  // NEAR = 0: sin perdida
+      std::vector<uint8_t> B( std::max( cap , enc.estimated_destination_size() ) );
+      enc.destination( B );
+      const size_t n = enc.encode( src );
+      B.resize( n );
+      out = std::move( B );
+      return true;
+    } catch( const charls::jpegls_error &e ){
+      if( e.code().value() == (int)charls::jpegls_errc::destination_buffer_too_small && attempt < 2 ){ cap *= 2;  continue; }
+      why = std::string( "CharLS cannot encode a " ) + std::to_string( ni ) + " x " + std::to_string( rows ) + " image: " + e.what();
+      return false;
+    } catch( const std::exception &e ){
+      throw Error( "internal" , std::string( "CharLS: " ) + e.what() );
+    }
   }
 }
 
@@ -168,31 +212,92 @@ static std::vector<uint8_t> png_( const std::vector<uint8_t> &v , int64_t r , in
 // fallo a mitad deja el destino como estaba. chunks: bytes, o un rango de otro
 // fichero (que puede ser el propio destino: se lee del original)
 namespace detail {
+// los trozos que vienen de otro fichero, copiados con UN buffer para toda la escritura, sin
+// poner a cero, y con el fichero de origen abierto mientras los trozos sigan siendo suyos
+// (2026-11-30, la auditoria FM113: un ifstream y un vector de 64 MB a cero POR TROZO, 17 ms
+// por miembro de un .mi3d). Lo usa tambien mi3d.cpp al anadir en el sitio
+void copy_chunks( std::ostream &o , const std::vector<Chunk> &chunks , const std::string &dst ){
+  size_t need = 0;
+  for( const Chunk &c : chunks ) if( !c.b ) need = std::max<size_t>( need , (size_t)std::min<int64_t>( c.len , (int64_t)1 << 22 ) );
+  std::unique_ptr<char[]> buf( need ? new char[need] : nullptr );
+  std::ifstream s;  std::string open;
+  for( const Chunk &c : chunks ){
+    if( c.b ){
+      o.write( (const char*)c.b->data() , (std::streamsize)c.b->size() );
+    } else {
+      if( open != c.file || !s.is_open() ){
+        if( s.is_open() ) s.close();
+        s.clear();  s.open( u8p( c.file ) , std::ios::binary );
+        if( !s ) throw Error( "cannotOpen" , "cannot read '" + c.file + "'" );
+        open = c.file;
+      }
+      s.clear();  s.seekg( c.off );
+      int64_t left = c.len;
+      while( left > 0 ){
+        const int64_t k = std::min<int64_t>( left , (int64_t)need );
+        s.read( buf.get() , (std::streamsize)k );
+        if( s.gcount() != k ) throw Error( "cannotOpen" , "'" + c.file + "' ends before byte " + i2s( c.off + c.len ) );
+        o.write( buf.get() , (std::streamsize)k );
+        left -= k;
+      }
+    }
+    if( !o ) throw Error( "cannotOpen" , "cannot write '" + dst + "' (disk full?)" );
+  }
+}
+
+// TMP sobre DST (en la MISMA carpeta: lo da write_atomic) con FileRenameInfoEx y FILE_RENAME_FLAG_POSIX_SEMANTICS
+// (Windows 10 1709 o despues, NTFS): el destino se sustituye aunque otro handle lo tenga abierto
+// con FILE_SHARE_DELETE (ese handle sigue viendo el fichero de antes). False si no se pudo (otro
+// sistema de ficheros, un Windows anterior, alguien que lo tiene abierto sin compartir el
+// borrado...): quien llama hace el renombrado de siempre.
+// El destino va como ruta NT ENTERA (\??\C:\... o \??\UNC\...): un nombre suelto, sin
+// RootDirectory, NO es 'en la misma carpeta' sino relativo a la carpeta actual del proceso
+// (MEDIDO 2026-12-02: el temporal acababa en la carpeta actual y el destino quedaba como estaba)
+static bool rename_posix_( const std::filesystem::path &tmp , const std::filesystem::path &dst , unsigned long &err ){
+  err = 0;
+#ifdef _WIN32
+  // (sin comparar las carpetas de tmp y dst: write_atomic da tmp = dst + '.part...', y fs_path pone
+  // el prefijo \\?\ desde 200 caracteres, asi que uno puede llevarlo y el otro no -- MEDIDO: un
+  // destino de menos de 200 caracteres con su temporal de mas no se renombraba --)
+  if( dst.filename().empty() ) return false;
+  std::error_code e0;
+  std::wstring full = std::filesystem::absolute( dst , e0 ).wstring();
+  if( e0 || full.size() < 3 ) return false;
+  const std::wstring NT = L"\\??\\";
+  if( full.rfind( L"\\\\?\\" , 0 ) == 0 ) full = full.substr( 4 );                      // \\?\C:\... o \\?\UNC\... (fs_path, rutas largas)
+  if( full.rfind( L"UNC\\" , 0 ) == 0 ) full = NT + full;                                // -> \??\UNC\server\share\...
+  else if( full.rfind( L"\\\\" , 0 ) == 0 ) full = NT + L"UNC\\" + full.substr( 2 );     // \\server\share\... -> \??\UNC\server\share\...
+  else if( full.size() >= 3 && full[1] == L':' && full[2] == L'\\' ) full = NT + full;   // C:\... -> \??\C:\...
+  else return false;
+  const std::wstring &name = full;
+  const HANDLE h = CreateFileW( tmp.c_str() , DELETE | SYNCHRONIZE , FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE , nullptr , OPEN_EXISTING , FILE_ATTRIBUTE_NORMAL , nullptr );
+  if( h == INVALID_HANDLE_VALUE ){ err = GetLastError();  return false; }
+  std::vector<unsigned char> buf( sizeof( FILE_RENAME_INFO ) + ( name.size() + 1 ) * sizeof( wchar_t ) , 0 );
+  FILE_RENAME_INFO *ri = reinterpret_cast<FILE_RENAME_INFO*>( buf.data() );
+  const DWORD flags = 0x1 | 0x2;                                       // FILE_RENAME_FLAG_REPLACE_IF_EXISTS | _POSIX_SEMANTICS
+  std::memcpy( buf.data() , &flags , sizeof flags );                    // el union ReplaceIfExists / Flags, al principio
+  ri->RootDirectory = nullptr;                                         // la ruta NT entera (arriba)
+  ri->FileNameLength = (DWORD)( name.size() * sizeof( wchar_t ) );
+  std::memcpy( ri->FileName , name.c_str() , ri->FileNameLength );
+  const BOOL ok = SetFileInformationByHandle( h , (FILE_INFO_BY_HANDLE_CLASS)22 , ri , (DWORD)buf.size() );   // 22 = FileRenameInfoEx
+  if( !ok ) err = GetLastError();
+  CloseHandle( h );
+  return ok != 0;
+#else
+  (void)tmp;  (void)dst;  return false;                                // POSIX: rename ya sustituye
+#endif
+}
+
 void write_atomic( const std::string &path , const std::vector<Chunk> &chunks ){
-  const std::string tmp = path + ".part" + std::to_string( I3D_GETPID() );
+  // el temporal, .part<PID>_<n>: n un contador del proceso, que dos hilos que escriben el
+  // mismo destino no se pisen el temporal (2026-11-30, la auditoria FM116)
+  static std::atomic<unsigned> counter{ 0 };
+  const std::string tmp = path + ".part" + std::to_string( I3D_GETPID() ) + "_" + std::to_string( ++counter );
   {
     std::ofstream o( u8p( tmp ) , std::ios::binary | std::ios::trunc );
     if( !o ) throw Error( "cannotOpen" , "cannot create '" + tmp + "'" );
     try {
-      for( const Chunk &c : chunks ){
-        if( c.b ){
-          o.write( (const char*)c.b->data() , (std::streamsize)c.b->size() );
-        } else {
-          std::ifstream s( u8p( c.file ) , std::ios::binary );
-          if( !s ) throw Error( "cannotOpen" , "cannot read '" + c.file + "'" );
-          s.seekg( c.off );
-          std::vector<char> buf( 1 << 26 );
-          int64_t left = c.len;
-          while( left > 0 ){
-            const int64_t k = std::min<int64_t>( left , (int64_t)buf.size() );
-            s.read( buf.data() , (std::streamsize)k );
-            if( s.gcount() != k ) throw Error( "cannotOpen" , "'" + c.file + "' ends before byte " + i2s( c.off + c.len ) );
-            o.write( buf.data() , (std::streamsize)k );
-            left -= k;
-          }
-        }
-        if( !o ) throw Error( "cannotOpen" , "cannot write '" + tmp + "' (disk full?)" );
-      }
+      copy_chunks( o , chunks , tmp );
       o.close();
       if( !o ) throw Error( "cannotOpen" , "cannot close '" + tmp + "'" );
     } catch( ... ){
@@ -200,15 +305,36 @@ void write_atomic( const std::string &path , const std::vector<Chunk> &chunks ){
       throw;
     }
   }
-  std::error_code ec;
-  std::filesystem::rename( u8p( tmp ) , u8p( path ) , ec );
-  if( ec ){
-    std::error_code e2;  std::filesystem::remove( u8p( tmp ) , e2 );
-    throw Error( "cannotOpen" , "cannot replace '" + path + "': " + ec.message() );
+  // el renombrado, con REINTENTOS (FM116): en Windows no se puede sustituir un fichero que
+  // otro proceso tiene abierto (un lector, un antivirus, el Explorador con su miniatura), y
+  // el choque suele durar milisegundos. Hasta unos 3 s, antes de perder el trabajo.
+  // Primero el renombrado POSIX (rename_posix_, 2026-12-02, ronda 5 de MI110): sustituye el
+  // destino aunque este abierto, si quien lo tiene abierto lo comparte para borrar
+  // (FILE_SHARE_DELETE): la reserva de 0 bytes que convert_to_MI3D tiene abierta asi, para
+  // que ningun otro proceso la pueda abrir y dejarla sin borrar; y un lector que lo comparta
+  std::error_code ec;  unsigned long perr = 0;
+  for( int t = 0 ; t < 30 ; t++ ){
+    ec.clear();
+    if( rename_posix_( u8p( tmp ) , u8p( path ) , perr ) ) return;
+    std::filesystem::rename( u8p( tmp ) , u8p( path ) , ec );
+    if( !ec ) return;
+    std::this_thread::sleep_for( std::chrono::milliseconds( t < 10 ? 20 : 150 ) );
   }
+  std::error_code e2;  std::filesystem::remove( u8p( tmp ) , e2 );
+  throw Error( "cannotOpen" , "cannot replace '" + path + "' (another process has it open?): " + ec.message() + ( perr ? " (POSIX rename: Windows error " + std::to_string( perr ) + ")" : "" ) );
 }
 
 std::vector<uint8_t> hide_block( const std::string &text ){ return hide_( text , HIDD_SEED , HIDD_MULT ); }
+
+// un texto para un 'set' de info.* (i3d_quote): "..." con \" y \\, y cada '$' como '$$'
+// (2026-11-30, la auditoria FM119: los textos de info.* sustituyen $VARIABLES$, y un '$'
+// suelto hacia fallar i3d_edit con un error 'internal' en la relectura)
+std::string quote_info( const std::string &s ){
+  std::string t;  for( char c : s ){ t += c;  if( c == '$' ) t += '$'; }
+  std::string q = "\"";
+  for( char c : t ){ if( c == '\\' || c == '"' ) q += '\\';  q += c; }
+  return q + "\"";
+}
 std::vector<uint8_t> i3db_header( const std::string &text ){ return i3db_( text ); }
 
 std::string now_text(){
@@ -250,6 +376,63 @@ static void check_text( const std::string &s , const std::string &what ){
     i += n;
   }
 }
+// un valor JSON (RFC 8259) entero, para info.KEY = {...} (SPEC 7.1). En una linea:
+// los caracteres de control ya los rechaza check_text, y dentro de una cadena JSON
+// tendrian que ir escapados de todos modos
+static void json_ws_( const std::string &s , size_t &i ){ while( i < s.size() && ( s[i] == ' ' || s[i] == '\t' ) ) i++; }
+static bool json_value_( const std::string &s , size_t &i , int depth ){
+  if( depth > 256 ) return false;
+  json_ws_( s , i );
+  if( i >= s.size() ) return false;
+  const char c = s[i];
+  if( c == '{' || c == '[' ){
+    const char close = c == '{' ? '}' : ']';
+    i++;  json_ws_( s , i );
+    if( i < s.size() && s[i] == close ){ i++; return true; }
+    for( ;; ){
+      if( c == '{' ){
+        if( i >= s.size() || s[i] != '"' ) return false;
+        if( !json_value_( s , i , depth + 1 ) ) return false;            // la clave, una cadena
+        json_ws_( s , i );
+        if( i >= s.size() || s[i] != ':' ) return false;
+        i++;
+      }
+      if( !json_value_( s , i , depth + 1 ) ) return false;
+      json_ws_( s , i );
+      if( i < s.size() && s[i] == ',' ){ i++; json_ws_( s , i ); continue; }
+      if( i < s.size() && s[i] == close ){ i++; return true; }
+      return false;
+    }
+  }
+  if( c == '"' ){
+    for( i++ ; i < s.size() ; i++ ){
+      if( s[i] == '"' ){ i++; return true; }
+      if( s[i] != '\\' ) continue;
+      if( ++i >= s.size() ) return false;
+      if( std::strchr( "\"\\/bfnrt" , s[i] ) ) continue;
+      if( s[i] != 'u' || i + 4 >= s.size() ) return false;
+      for( int k = 1 ; k <= 4 ; k++ ) if( !isxdigit( (unsigned char)s[i+k] ) ) return false;
+      i += 4;
+    }
+    return false;
+  }
+  for( const char *lit : { "true" , "false" , "null" } ){
+    const size_t n = std::strlen( lit );
+    if( s.compare( i , n , lit ) == 0 ){ i += n; return true; }
+  }
+  const size_t i0 = i;                                                  // un numero
+  if( i < s.size() && s[i] == '-' ) i++;
+  if( i < s.size() && s[i] == '0' ) i++;
+  else if( i < s.size() && s[i] >= '1' && s[i] <= '9' ) while( i < s.size() && isdigit( (unsigned char)s[i] ) ) i++;
+  else return false;
+  if( i < s.size() && s[i] == '.' ){ i++;  if( i >= s.size() || !isdigit( (unsigned char)s[i] ) ) return false;  while( i < s.size() && isdigit( (unsigned char)s[i] ) ) i++; }
+  if( i < s.size() && ( s[i] == 'e' || s[i] == 'E' ) ){
+    i++;  if( i < s.size() && ( s[i] == '+' || s[i] == '-' ) ) i++;
+    if( i >= s.size() || !isdigit( (unsigned char)s[i] ) ) return false;
+    while( i < s.size() && isdigit( (unsigned char)s[i] ) ) i++;
+  }
+  return i > i0;
+}
 static std::string info_key_( std::string k ){
   if( k.compare( 0 , 5 , "info." ) == 0 ) k = k.substr( 5 );
   if( !valid_key( k ) ) throw Error( "badInput" , "'" + k + "' is not a key: letters, digits, _ and . (info.a.b)" );
@@ -259,11 +442,23 @@ static bool vis_( int v ){
   if( v != 0 && v != 1 ) throw Error( "badInput" , "visible is 1 (true: in the header, readable) or 0 (false: in the hidden part)" );
   return v == 1;
 }
+// una clave dada dos veces (2026-11-30, la auditoria FM103): el lector la rechaza (SPEC 2,
+// 'a key without ( ) appears once'), y el escritor escribia con codigo 0 un fichero que su
+// propio lector no abre
+static void once_( const std::vector<Writer::Item> &info , const std::string &key ){
+  for( const auto &x : info ) if( x.key == key ) throw Error( "badInput" , "info." + key + " is given twice (a key appears once, SPEC 2)" );
+}
 static std::string quote_( const std::string &s ){
   std::string q = "\"";
   for( char c : s ){ if( c == '\\' || c == '"' ) q += '\\';  q += c; }
   return q + "\"";
 }
+bool detail::json_valid( const std::string &s ){
+  if( s.empty() || ( s[0] != '{' && s[0] != '[' ) ) return false;
+  size_t i = 0;
+  return json_value_( s , i , 0 ) && i == s.size();
+}
+std::string detail::quote( const std::string &s ){ return quote_( s ); }
 static std::string tail_( const std::string &comment ){ return comment.empty() ? "" : "  # " + comment; }
 
 void Writer::set_grid( char axis , const double *v , size_t n ){
@@ -297,28 +492,89 @@ void Writer::set_data( const void *p , Type t , const std::vector<int64_t> &dims
 }
 
 
+// (2026-12-01, la auditoria DF120) un texto de info.* sustituye $VARIABLES$ al leerlo (SPEC 2),
+// asi que un '$' literal se escribe '$$'. add_info_text / add_info_rows_text lo doblan ELLOS (antes
+// lo tenia que hacer quien llamaba: 'US$ 5' se escribia sin error y el lector daba badVariable);
+// add_info_template / add_info_rows_template escriben el texto TAL CUAL, para los que llevan
+// $VARIABLES$ ('$DICOMDIR$/a.dcm'), y comprueban que cada '$' sea '$$' o abra un $NOMBRE$
+// cerrado (letras, digitos y _): si no, badInput
+static std::string dollars_( const std::string &s ){
+  std::string t;  t.reserve( s.size() );
+  for( char c : s ){ t += c;  if( c == '$' ) t += '$'; }
+  return t;
+}
+static void template_( const std::string &s , const std::string &what ){
+  for( size_t i = 0 ; i < s.size() ; ){
+    if( s[i] != '$' ){ i++;  continue; }
+    if( i + 1 < s.size() && s[i+1] == '$' ){ i += 2;  continue; }
+    size_t b = i + 1;
+    while( b < s.size() && ( isalnum( (unsigned char)s[b] ) || s[b] == '_' ) ) b++;
+    if( b == i + 1 || b >= s.size() || s[b] != '$' )
+      throw Error( "badInput" , what + ": a '$' that is neither '$$' nor the start of a $NAME$ (letters, digits, _): '" + s + "'" );
+    i = b + 1;
+  }
+}
 void Writer::add_info_text( const std::string &key , const std::string &value , int visible , const std::string &comment ){
-  Item it;  it.key = info_key_( key );  it.vis = vis_( visible );
+  add_text_( key , value , visible , comment , false );
+}
+void Writer::add_info_template( const std::string &key , const std::string &value , int visible , const std::string &comment ){
+  add_text_( key , value , visible , comment , true );
+}
+void Writer::add_text_( const std::string &key , const std::string &value , int visible , const std::string &comment , bool tmpl ){
+  Item it;  it.key = info_key_( key );  it.vis = vis_( visible );  once_( info_ , it.key );
   check_text( value , "info." + it.key );  check_text( comment , "the comment of info." + it.key );
-  it.text = quote_( value );  it.comment = comment;
+  if( tmpl ) template_( value , "info." + it.key );
+  it.text = quote_( tmpl ? value : dollars_( value ) );  it.comment = comment;
   info_.push_back( it );  took_( INFO , info_.size() - 1 );
 }
-void Writer::add_info_numbers( const std::string &key , const double *v , size_t n , int visible , const std::string &comment ){
-  Item it;  it.key = info_key_( key );  it.vis = vis_( visible );
+void Writer::add_info_json( const std::string &key , const std::string &json , int visible , const std::string &comment ){
+  Item it;  it.key = info_key_( key );  it.vis = vis_( visible );  once_( info_ , it.key );
+  check_text( json , "info." + it.key );  check_text( comment , "the comment of info." + it.key );
+  if( json.empty() || ( json[0] != '{' && json[0] != '[' ) ) throw Error( "badInput" , "info." + it.key + ": a JSON value must be an object {...} or an array [...]" );
+  size_t i = 0;
+  if( !json_value_( json , i , 0 ) || i != json.size() ) throw Error( "badInput" , "info." + it.key + " is not valid JSON (RFC 8259, on one line, no blanks around it)" );
+  it.text = json;  it.comment = comment;                                // tal cual: sin comillas ni escapes
+  info_.push_back( it );  took_( INFO , info_.size() - 1 );
+}
+// los numeros de un info.*: enteros sin '.0' si integers y TODOS lo son (exactos en double,
+// |v| <= 2^53); si no, reales en su forma canonica, con '.0' (2026-11-30, la auditoria MI122:
+// lo decide el VR del atributo, igual en un info.X suelto que en las filas por plano). NaN, Inf y
+// -Inf se escriben 'nan', 'inf', '-inf' (2026-12-01, la auditoria DF120: la gramatica ya los
+// admitia y el escritor los rechazaba; DICOM y DICOMstack usan NaN como 'sin valor'). Un no
+// finito NO pasa la lista de enteros a reales (2026-12-02, ronda 5 de DF120: un plano sin
+// SeriesNumber se escribe 'nan' y los demas siguen '7', sin '.0', por MI122): 'nan' e 'inf'
+// no son ni lo uno ni lo otro
+static std::vector<std::string> numbers_( const std::string &key , const double *v , size_t n , bool integers ){
+  (void)key;
+  for( size_t i = 0 ; i < n ; i++ ){
+    if( std::isfinite( v[i] ) && ( v[i] != std::floor( v[i] ) || std::fabs( v[i] ) > 9007199254740992.0 ) ) integers = false;
+  }
+  std::vector<std::string> s;
+  for( size_t i = 0 ; i < n ; i++ ) s.push_back( integers && std::isfinite( v[i] ) ? i2s( (int64_t)v[i] ) : num2str( v[i] ) );
+  return s;
+}
+void Writer::add_info_numbers( const std::string &key , const double *v , size_t n , int visible , const std::string &comment , bool integers ){
+  Item it;  it.key = info_key_( key );  it.vis = vis_( visible );  once_( info_ , it.key );
   if( !v || n == 0 ) throw Error( "badInput" , "info." + it.key + ": no numbers" );
   check_text( comment , "the comment of info." + it.key );
-  std::vector<std::string> s;
-  for( size_t i = 0 ; i < n ; i++ ){
-    if( !std::isfinite( v[i] ) ) throw Error( "badInput" , "info." + it.key + ": a number that is not finite" );
-    s.push_back( num2str( v[i] ) );
-  }
+  const std::vector<std::string> s = numbers_( it.key , v , n , integers );
   it.text = join( s , " " );  it.comment = comment;
   info_.push_back( it );  took_( INFO , info_.size() - 1 );
 }
 void Writer::add_info_rows_text( const std::string &key , const std::vector<std::string> &values , const std::vector<std::string> *comments , int visible ){
-  Item it;  it.kind = 1;  it.key = info_key_( key );  it.vis = vis_( visible );
+  add_rows_text_( key , values , comments , visible , false );
+}
+void Writer::add_info_rows_template( const std::string &key , const std::vector<std::string> &values , const std::vector<std::string> *comments , int visible ){
+  add_rows_text_( key , values , comments , visible , true );
+}
+void Writer::add_rows_text_( const std::string &key , const std::vector<std::string> &values , const std::vector<std::string> *comments , int visible , bool tmpl ){
+  Item it;  it.kind = 1;  it.key = info_key_( key );  it.vis = vis_( visible );  once_( info_ , it.key );
   if( values.empty() ) throw Error( "badInput" , "info." + it.key + ": no rows" );
-  for( const auto &s : values ){ check_text( s , "info." + it.key );  it.rows.push_back( quote_( s ) ); }
+  for( const auto &s : values ){
+    check_text( s , "info." + it.key );
+    if( tmpl ) template_( s , "info." + it.key );
+    it.rows.push_back( quote_( tmpl ? s : dollars_( s ) ) );           // DF120: el '$' lo dobla el escritor
+  }
   if( comments ){
     if( comments->size() != values.size() ) throw Error( "badInput" , "info." + it.key + ": one comment per row" );
     for( const auto &c : *comments ) check_text( c , "a comment of info." + it.key );
@@ -326,17 +582,12 @@ void Writer::add_info_rows_text( const std::string &key , const std::vector<std:
   } else it.perplane = true;
   info_.push_back( it );  took_( INFO , info_.size() - 1 );
 }
-void Writer::add_info_rows_numbers( const std::string &key , const double *v , size_t n , const std::vector<std::string> *comments , int visible ){
-  Item it;  it.kind = 1;  it.key = info_key_( key );  it.vis = vis_( visible );
+void Writer::add_info_rows_numbers( const std::string &key , const double *v , size_t n , const std::vector<std::string> *comments , int visible , bool integers ){
+  Item it;  it.kind = 1;  it.key = info_key_( key );  it.vis = vis_( visible );  once_( info_ , it.key );
   if( !v || n == 0 ) throw Error( "badInput" , "info." + it.key + ": no rows" );
-  // todos enteros (y exactos en double, |v| <= 2^53): se escriben como enteros,
-  // '5' y no '5.0' (planes.series, series.SeriesNumber); si no, como doubles
-  bool integer = true;
-  for( size_t i = 0 ; i < n ; i++ ){
-    if( !std::isfinite( v[i] ) ) throw Error( "badInput" , "info." + it.key + ": a number that is not finite" );
-    if( v[i] != std::floor( v[i] ) || std::fabs( v[i] ) > 9007199254740992.0 ) integer = false;
-  }
-  for( size_t i = 0 ; i < n ; i++ ) it.rows.push_back( integer ? i2s( (int64_t)v[i] ) : num2str( v[i] ) );
+  // enteros ('7', SeriesNumber) o reales ('40.0', TriggerTime) segun quien llama, por el VR
+  // del atributo (MI122; antes: enteros si TODOS lo eran, fuera cual fuera el atributo)
+  it.rows = numbers_( it.key , v , n , integers );
   if( comments ){
     if( comments->size() != n ) throw Error( "badInput" , "info." + it.key + ": one comment per row" );
     for( const auto &c : *comments ) check_text( c , "a comment of info." + it.key );
@@ -380,7 +631,21 @@ void Writer::set_thumbnail( const void *p , Type t , const std::string &tname , 
   uint64_t n = 1;  for( int64_t d : dims ) n *= (uint64_t)d;
   // uno solo: darlo otra vez lo reemplaza (y conserva sus comentarios)
   hasTh_ = true;  th_.dims = dims;
-  th_.v.assign( (const uint8_t*)p , (const uint8_t*)p + n );
+  // COMO MUCHO 50 FRAMES (2026-11-30, la auditoria DF126: en un cine la miniatura era el
+  // 14 % del fichero): los de unique( round( linspace( 1 , nf , min( 50 , nf ) ) ) ), como
+  // write_I3D. Con 50 o menos, todos
+  const int64_t nf = dims.size() >= 4 ? dims[3] : 1;
+  if( nf > 50 ){
+    const size_t fb = (size_t)( n / (uint64_t)nf );
+    std::vector<int64_t> keep;
+    for( int k = 0 ; k < 50 ; k++ ){
+      const int64_t f = (int64_t)std::round( 1.0 + (double)k * (double)( nf - 1 ) / 49.0 );
+      if( keep.empty() || keep.back() != f ) keep.push_back( f );
+    }
+    th_.v.resize( fb * keep.size() );
+    for( size_t q = 0 ; q < keep.size() ; q++ ) std::memcpy( th_.v.data() + q * fb , (const uint8_t*)p + (size_t)( keep[q] - 1 ) * fb , fb );
+    th_.dims[3] = (int64_t)keep.size();
+  } else th_.v.assign( (const uint8_t*)p , (const uint8_t*)p + n );
   took_( THUMB );
 }
 void Writer::set_plane_ref( int64_t k , int64_t t , const std::string &path ){
@@ -388,6 +653,17 @@ void Writer::set_plane_ref( int64_t k , int64_t t , const std::string &path ){
   check_text( path , "the path of plane (" + i2s( k ) + "," + i2s( t ) + ")" );
   std::string p = path;  std::replace( p.begin() , p.end() , '\\' , '/' );
   refs_[{ k , t }] = p;
+}
+
+// s empieza por p: en Windows sin distinguir mayusculas (la misma carpeta, FM121)
+static bool prefix_( const std::string &s , const std::string &p ){
+  if( s.size() < p.size() ) return false;
+#ifdef _WIN32
+  const std::wstring a = std::filesystem::u8path( s.substr( 0 , p.size() ) ).wstring() , b = std::filesystem::u8path( p ).wstring();
+  return a.size() == b.size() && _wcsnicmp( a.c_str() , b.c_str() , a.size() ) == 0;
+#else
+  return s.compare( 0 , p.size() , p ) == 0;
+#endif
 }
 
 static bool truth_( const std::string &v , const std::string &name ){
@@ -406,7 +682,8 @@ void Writer::set_option( const std::string &name , const std::string &value ){
   } else if( name == "Hidden" ) hidden_ = truth_( value , name );
   else if( name == "Verify" ) verify_ = truth_( value , name );
   else if( name == "Lazy" ) lazy_ = truth_( value , name );
-  else throw Error( "badOption" , "no option '" + name + "' (Blocks, MaxBlockBytes, Hidden, Lazy, Verify)" );
+  else if( name == "Crc0" ) crc0_ = truth_( value , name );      // (2026-11-30, la auditoria DF106)
+  else throw Error( "badOption" , "no option '" + name + "' (Blocks, MaxBlockBytes, Hidden, Lazy, Verify, Crc0)" );
 }
 
 void Writer::set_variable( const std::string &name , const std::string &value ){
@@ -601,8 +878,11 @@ static std::string euler_( const M3 &M ){
   return P.size() > 1 ? join( P , ", " ) + " (fixed axes)" : "";
 }
 
-static std::vector<std::string> transform_( const double *A ){
-  if( A[12] != 0 || A[13] != 0 || A[14] != 0 || A[15] != 1 ) throw Error( "badTransform" , "the 4th row of the transform must be exactly 0 0 0 1." );
+// head: 'transform', o 'registration.transformation' (DF104: la misma forma, alineada y con sus
+// comentarios de rotacion debajo)
+static std::vector<std::string> transform_( const double *A , const std::string &key = "transform" ){
+  if( A[12] != 0 || A[13] != 0 || A[14] != 0 || A[15] != 1 ) throw Error( "badTransform" , "the 4th row of the " + key + " must be exactly 0 0 0 1." );
+  for( int k = 0 ; k < 12 ; k++ ) if( key != "transform" && !std::isfinite( A[k] ) ) throw Error( "badTransform" , "the " + key + " has a number that is not finite." );
   // cada numero en parte entera (a la derecha) y resto (a la izquierda): el punto,
   // o si no el exponente, marca el corte. Siempre las tres filas, 12 numeros
   std::string ip[3][4] , rp[3][4];
@@ -613,7 +893,7 @@ static std::vector<std::string> transform_( const double *A ){
     ip[r][c] = s.substr( 0 , k );  rp[r][c] = s.substr( k );
     wi[c] = std::max( wi[c] , ip[r][c].size() );  wr[c] = std::max( wr[c] , rp[r][c].size() );
   }
-  const std::string head = "transform = ";
+  const std::string head = key + " = ";
   std::vector<std::string> L;
   for( int r = 0 ; r < 3 ; r++ ){
     std::string line = r == 0 ? head : spaces( (int64_t)head.size() );
@@ -627,6 +907,32 @@ static std::vector<std::string> transform_( const double *A ){
   const M3 M = { A[0] , A[1] , A[2] , A[4] , A[5] , A[6] , A[8] , A[9] , A[10] };
   for( const std::string &c : { describe_( M ) , euler_( M ) } ) if( !c.empty() ) L.push_back( "# " + c );
   return L;
+}
+
+// el corregistro (SPEC 3.3; 2026-12-01, la auditoria DF104): registration.target, un texto, y
+// registration.transformation, como transform. En un .i3d, detras de transform; en un .mi3d,
+// detras de las lineas i3d(n)
+std::vector<std::string> detail::registration_lines( const Registration &R ){
+  std::vector<std::string> L;
+  if( R.has_target ){
+    check_text( R.target , "registration.target" );
+    L.push_back( "registration.target = " + quote_( R.target ) );
+  }
+  if( R.has_transformation ){
+    const auto T = transform_( R.A.data() , "registration.transformation" );
+    L.insert( L.end() , T.begin() , T.end() );
+  }
+  return L;
+}
+void Writer::set_registration_target( const std::string &target ){
+  check_text( target , "registration.target" );
+  reg_.has_target = true;  reg_.target = target;
+}
+void Writer::set_registration_transformation( const double *rows16 ){
+  if( !rows16 ) throw Error( "badInput" , "NULL registration.transformation" );
+  Registration r;  std::copy( rows16 , rows16 + 16 , r.A.begin() );  r.has_transformation = true;
+  (void)transform_( r.A.data() , "registration.transformation" );          // 12 numeros finitos y la fila 4 = 0 0 0 1
+  reg_.has_transformation = true;  reg_.A = r.A;
 }
 
 // un tramo a..b (1-based) de una dimension de n: un indice como numero, ':' la
@@ -674,9 +980,42 @@ static std::string key_of_( const std::string &l ){
 }
 
 // ====================================================================== write
+// el fichero en sus trozos, como un Source: para releer lo escrito sin juntarlo en memoria
+namespace {
+struct PiecesSource : Source {
+  const std::vector<std::vector<uint8_t>> &P;  int64_t n = 0;
+  explicit PiecesSource( const std::vector<std::vector<uint8_t>> &p ) : P( p ){ for( auto &x : P ) n += (int64_t)x.size(); }
+  int64_t size() const override { return n; }
+  int64_t read( int64_t off , void *dst , int64_t k ) const override {
+    if( off < 0 || off >= n || k <= 0 ) return 0;
+    k = std::min( k , n - off );
+    int64_t got = 0 , at = 0;
+    for( const auto &x : P ){
+      const int64_t sz = (int64_t)x.size();
+      if( off + got < at + sz && got < k ){
+        const int64_t a = off + got - at , m = std::min( sz - a , k - got );
+        std::memcpy( (uint8_t*)dst + got , x.data() + a , (size_t)m );
+        got += m;
+      }
+      at += sz;
+      if( got >= k ) break;
+    }
+    return got;
+  }
+};
+}
+
 void Writer::write( const std::string &path ) const {
   std::vector<std::vector<uint8_t>> P;
   encode_( P );
+  // LO ESCRITO SE RELEE antes de ponerlo en su sitio (2026-11-30, la auditoria FM103, FM114,
+  // FM124: el escritor dejaba con codigo 0 ficheros que su propio lector rechaza): la
+  // cabecera entera, como la abriria i3d_open, sin juntar los trozos en memoria
+  {
+    std::shared_ptr<const Source> src( new PiecesSource( P ) );
+    try { File check( src , path , {} ); }
+    catch( const Error &e ){ throw Error( "internal" , "the writer made a file its reader refuses (nothing written): [" + e.id + "] " + e.what() ); }
+  }
   std::vector<Chunk> ch;
   for( const auto &p : P ) ch.push_back( { &p } );
   detail::write_atomic( path , ch );
@@ -703,20 +1042,28 @@ void Writer::encode_( std::vector<std::vector<uint8_t>> &pieces ) const {
   const std::vector<int64_t> csz( sz.begin() + 4 , sz.end() );
   int64_t ncomp = 1;  for( int64_t c : csz ) ncomp *= c;
   const std::string tn = type_name( T );
-  // FORMA CANONICA (SPEC 9): el encoding lo fija el tipo
-  const bool jls = T == Type::uint8 || T == Type::int8 || T == Type::uint16 || T == Type::int16;
+  // FORMA CANONICA (SPEC 9): el encoding lo fija el tipo. logical (2026-11-30, DF112): uint8
+  // 0/1 en <jpegls>
+  const bool jls = T == Type::uint8 || T == Type::int8 || T == Type::uint16 || T == Type::int16 || T == Type::logical;
+  if( T == Type::logical )
+    for( uint8_t x : D_ ) if( x > 1 ) throw Error( "badData" , "logical data holds 0 and 1 only" );
   const std::string encoding = jls ? "jpegls" : "zlib";
 
   std::vector<Line> H;
   std::vector<int64_t> ssz = sz;  if( ncomp == 1 ) ssz.resize( 4 );
-  // la primera linea: con los add_comment('\b...') dados antes que ninguna pieza
-  H.push_back( Line( "I3D" + comment_ ) );
+  // la primera linea: con los add_comment('\b...') dados antes que ninguna pieza. La firma
+  // con su version, 'I3D01', desde 2026-11-30 (la auditoria DF102)
+  H.push_back( Line( "I3D01" + comment_ ) );
 
   // las rejillas: sin darlas, 0 : 1 : n-1
   std::vector<double> G[4];
   size_t w = 0;
   const char *AX = "XYZT";
   for( int g = 0 ; g < 4 ; g++ ){
+    // SPEC 3.1: como mucho 2^24 valores por rejilla, lo mismo que el lector (2026-11-30, la
+    // auditoria FM114: se escribia 'X[16777217] = ...' con codigo 0)
+    if( sz[g] > 16777216 || ( hasG_[g] && G_[g].size() > 16777216 ) )
+      throw Error( "badGrid" , std::string( 1 , AX[g] ) + " has more than 2^24 values (SPEC 3.1)" );
     if( hasG_[g] ) G[g] = G_[g];
     else for( int64_t q = 0 ; q < sz[g] ; q++ ) G[g].push_back( (double)q );
     if( (int64_t)G[g].size() != sz[g] ) throw Error( "badGrid" , std::string( 1 , AX[g] ) + " has " + i2s( (int64_t)G[g].size() ) + " values and data " + i2s( sz[g] ) + " along it" );
@@ -731,6 +1078,7 @@ void Writer::encode_( std::vector<std::vector<uint8_t>> &pieces ) const {
   };
   for( int g = 0 ; g < 4 ; g++ ) lines( grid_( AX[g] , G[g] , w ) , nG_[g] );
   lines( transform_( A_ ) , nA_ );
+  for( const std::string &l : detail::registration_lines( reg_ ) ) H.push_back( Line( l ) );   // DF104
 
   // ---------------------------------------------------------------- bloques
   const bool lazy = lazy_ || !refs_.empty();
@@ -777,6 +1125,7 @@ void Writer::encode_( std::vector<std::vector<uint8_t>> &pieces ) const {
       put( hv + "---\n" );
       try {
         File F( tf.u8string() );
+        F.allow_any_path( true );                          // las rutas de quien escribe, absolutas
         std::vector<uint8_t> out( D_.size() );
         F.read_data( out.data() , out.size() );
         for( size_t q = 0 ; q < kind.size() ; q++ )
@@ -789,6 +1138,7 @@ void Writer::encode_( std::vector<std::vector<uint8_t>> &pieces ) const {
           bool ok = false;
           try {
             File F( tf.u8string() );
+            F.allow_any_path( true );
             std::vector<uint8_t> out( (size_t)plane );
             F.read_data( out.data() , out.size() );
             ok = std::memcmp( out.data() , D_.data() + q * plane , (size_t)plane ) == 0;
@@ -819,10 +1169,25 @@ void Writer::encode_( std::vector<std::vector<uint8_t>> &pieces ) const {
     }
     std::replace( DDIR.begin() , DDIR.end() , '\\' , '/' );
     if( DDIR.back() != '/' ) DDIR += '/';
+    bool spelled = false;
     for( size_t q = 0 ; q < kind.size() ; q++ ){
       if( kind[q] != 1 ) continue;
-      if( ref[q].compare( 0 , DDIR.size() , DDIR ) != 0 ) throw Error( "badOption" , "'" + ref[q] + "' is not under $DICOMDIR$ '" + DDIR + "'." );
-      std::string s;  for( char c : ref[q].substr( DDIR.size() ) ){ s += c;  if( c == '$' ) s += '$'; }   // '$' literal: '$$' (SPEC 2)
+      // en Windows, la misma carpeta con otras mayusculas ES la carpeta (2026-11-30, la
+      // auditoria FM121: 'C:/Datos' y 'c:/datos' daban 'is not under $DICOMDIR$'); y
+      // $DICOMDIR$ se escribe con la grafia de las referencias
+      if( !prefix_( ref[q] , DDIR ) ) throw Error( "badOption" , "'" + ref[q] + "' is not under $DICOMDIR$ '" + DDIR + "'." );
+      if( !spelled ){ DDIR = ref[q].substr( 0 , DDIR.size() );  spelled = true; }
+      const std::string rest = ref[q].substr( DDIR.size() );
+      // SPEC 4 (2026-11-30, la auditoria DF127): lo de detras de $DICOMDIR$ no sube ni es
+      // otra unidad: el lector lo rechazaria
+      for( size_t a = 0 ; a <= rest.size() ; ){
+        size_t b = rest.find( '/' , a );  if( b == std::string::npos ) b = rest.size();
+        const std::string c = rest.substr( a , b - a );
+        if( c == ".." || c.find( ':' ) != std::string::npos || ( a == 0 && c.empty() ) )
+          throw Error( "badOption" , "'" + ref[q] + "' is not inside $DICOMDIR$ '" + DDIR + "' ('..', ':' or '//')." );
+        a = b + 1;
+      }
+      std::string s;  for( char c : rest ){ s += c;  if( c == '$' ) s += '$'; }   // '$' literal: '$$' (SPEC 2)
       ref[q] = "$DICOMDIR$/" + s;
     }
     DDIR.pop_back();
@@ -883,19 +1248,56 @@ void Writer::encode_( std::vector<std::vector<uint8_t>> &pieces ) const {
     }
     // los bytes del bloque, en orden i j k t c
     const int64_t nkb = P[p].k2 - P[p].k1 + 1 , ntb = P[p].t2 - P[p].t1 + 1;
+    // zlib de un tipo de mas de un byte: BARAJADO por elemento (2026-11-30, la auditoria
+    // DF111: el byte 0 de todos, luego el 1...; los bytes altos de un float o de un entero
+    // grande se parecen entre si y comprimen mejor juntos), y a nivel 6. Barajado directo
+    // desde data, tramo a tramo y con el crc a la vez: sin otra copia del bloque en memoria
+    const bool shuf = !jls && es > 1;
     std::vector<uint8_t> raw( (size_t)( plane * nkb * ntb * ncomp ) );
-    uint8_t *o = raw.data();
-    for( int64_t c = 0 ; c < ncomp ; c++ ) for( int64_t t = P[p].t1 ; t <= P[p].t2 ; t++ ){
-      std::memcpy( o , plane_ptr( P[p].k1 , t , c ) , (size_t)( plane * nkb ) );
-      o += plane * nkb;
+    uLong crcz = crc32( 0L , Z_NULL , 0 );
+    {
+      const size_t n = raw.size() / (size_t)es , seg = (size_t)( plane * nkb );
+      size_t g = 0;                                                   // el elemento donde empieza el tramo
+      for( int64_t c = 0 ; c < ncomp ; c++ ) for( int64_t t = P[p].t1 ; t <= P[p].t2 ; t++ ){
+        const uint8_t *src = plane_ptr( P[p].k1 , t , c );
+        for( size_t q = 0 ; q < seg ; q += 0x40000000 ) crcz = crc32( crcz , src + q , (uInt)std::min<size_t>( 0x40000000 , seg - q ) );
+        if( shuf ){
+          const size_t m = seg / (size_t)es;
+          for( int64_t b = 0 ; b < es ; b++ ){ uint8_t *d = raw.data() + (size_t)b * n + g;  for( size_t i = 0 ; i < m ; i++ ) d[i] = src[i * (size_t)es + (size_t)b]; }
+          g += m;
+        } else { std::memcpy( raw.data() + g , src , seg );  g += seg; }
+      }
     }
-    const uint32_t crc = crc32_( raw.data() , raw.size() );
-    B.push_back( jls ? jpegls_( raw , T , ni , nj * nkb * ntb * ncomp ) : deflate_( raw.data() , raw.size() ) );
+    const uint32_t crc = (uint32_t)crcz;
+    // JPEG-LS para los enteros de 8/16 bits; pero si CharLS no puede con el bloque, o lo deja
+    // MAS GRANDE que en crudo (un ruido de todo el rango), ese bloque va en zlib, barajado como
+    // todo zlib de mas de un byte (2026-12-01, la auditoria DF110: antes el fichero no se
+    // escribia, 'CharLS: The destination buffer is too small'). SPEC 9: la excepcion
+    std::string enc = encoding;
+    bool sh = shuf;
+    if( jls ){
+      std::vector<uint8_t> J;  std::string why;
+      if( jpegls_( raw , T , ni , nj * nkb * ntb * ncomp , J , why ) && J.size() <= raw.size() ){ B.push_back( std::move( J ) ); }
+      else {
+        std::vector<uint8_t>().swap( J );
+        enc = "zlib";  sh = es > 1;
+        if( sh ){                                                     // barajado por elemento
+          std::vector<uint8_t> s( raw.size() );
+          const size_t n = raw.size() / (size_t)es;
+          for( int64_t b = 0 ; b < es ; b++ ){ uint8_t *d = s.data() + (size_t)b * n;  for( size_t i = 0 ; i < n ; i++ ) d[i] = raw[i * (size_t)es + (size_t)b]; }
+          raw.swap( s );
+        }
+        B.push_back( deflate_( raw.data() , raw.size() , 6 ) );
+      }
+      std::vector<uint8_t>().swap( raw );
+    }
+    else { B.push_back( deflate_( raw.data() , raw.size() , 6 ) );  std::vector<uint8_t>().swap( raw ); }
     // @a:b INCLUSIVO, como en MATLAB: b es el ULTIMO byte del bloque
     Line L;
-    L.pre = lhs + "<" + encoding + spaces( 4 - (int64_t)encoding.size() ) + " " + tn + " @";
+    L.pre = lhs + "<" + enc + spaces( 4 - (int64_t)enc.size() ) + " " + tn + " @";
     L.off = true;  L.a = off;  L.b = off + (int64_t)B.back().size() - 1;
-    L.post = " crc " + hex8( crc ) + ">";
+    // crc0, el de los bytes TAL CUAL en el fichero (DF106; la opcion Crc0, 1 por defecto)
+    L.post = std::string( sh ? " shuffle" : "" ) + ( crc0_ ? " crc0 " + hex8( crc32_( B.back().data() , B.back().size() ) ) : std::string() ) + " crc " + hex8( crc ) + ">";
     if( p == 0 ){ L.post += summary + nD_.tail;  pre( nD_ , false ); }
     H.push_back( L );
     off += (int64_t)B.back().size();
@@ -908,7 +1310,8 @@ void Writer::encode_( std::vector<std::vector<uint8_t>> &pieces ) const {
     Line L;
     L.pre = "thumbnail = <png uint8 {" + dims_text( th_.dims , " " ) + "} @";
     L.off = true;  L.a = off;  L.b = off + (int64_t)B.back().size() - 1;
-    L.post = " crc " + hex8( crc32_( th_.v.data() , th_.v.size() ) ) + ">" + nT_.tail;     // de los PIXELES, no del PNG
+    L.post = ( crc0_ ? " crc0 " + hex8( crc32_( B.back().data() , B.back().size() ) ) : std::string() ) +   // crc0: el del PNG (DF106)
+             " crc " + hex8( crc32_( th_.v.data() , th_.v.size() ) ) + ">" + nT_.tail;     // crc: de los PIXELES, no del PNG
     H.push_back( L );
     off += (int64_t)B.back().size();
   }
@@ -988,7 +1391,8 @@ void Writer::encode_( std::vector<std::vector<uint8_t>> &pieces ) const {
       else D = (int64_t)z.size() + HOLE / 2;
     }
     if( !ok ) throw Error( "internal" , "the <hidden> block does not settle in front of the data (20 tries)." );
-    hline.push_back( Line( "header = <hidden @0:" + i2s( (int64_t)z.size() - 1 ) + ">  # the rest of the header" ) );
+    // <folded> desde 2026-11-30 (la auditoria DF107; los lectores aceptan <hidden>, el nombre de antes)
+    hline.push_back( Line( "header = <folded @0:" + i2s( (int64_t)z.size() - 1 ) + ">  # the rest of the header" ) );
     z.resize( (size_t)D , 0 );
   }
   // la disposicion: lo de antes de info, 'header = <hidden>' delante del primer
@@ -1003,6 +1407,9 @@ void Writer::encode_( std::vector<std::vector<uint8_t>> &pieces ) const {
   for( const Line &L : Hpre ) text += L.text( D ) + "\n";
   if( !Hinf.empty() ){ text += "\n";  for( const Line &L : Hinf ) text += L.text( D ) + "\n"; }
   text += "\n";
+  // la suma de comprobacion de la cabecera en texto, la ultima linea (2026-11-30, la
+  // auditoria FM115); en un I3Db, la de la cabecera desplegada
+  text = detail::seal_header( text );
 
   // ---------------------------------------------------------------- escribir
   std::vector<uint8_t> head;
@@ -1016,9 +1423,17 @@ void Writer::encode_( std::vector<std::vector<uint8_t>> &pieces ) const {
 // ====================================================================== rewrite
 void rewrite( const std::string &src , const std::string &dst , bool hidden ){
   File F( src );
+  // un Lazy con rutas relativas, a otra carpeta: sus <dicom> ya no resolverian (2026-11-30,
+  // la auditoria FM108; SPEC 14.8)
+  if( detail::lazy_relative( F.entries() ) && detail::folder_key( src ) != detail::folder_key( dst ) )
+    throw Error( "lazyFolder" , "'" + src + "' is Lazy with RELATIVE paths: from the folder of '" + dst + "' they would not resolve (SPEC 14.8). Write it next to the original." );
+  // la firma de ahora, 'I3D01' (DF102): lo de antes se lee igual con ella
+  std::string t0 = F.header();
+  { const size_t e = t0.find( '\n' );  t0 = detail::magic_line( t0.substr( 0 , e ) ) + ( e == std::string::npos ? "" : t0.substr( e ) ); }
+  t0 = detail::seal_header( t0 );                          // FM115: la headercrc, rehecha
   std::vector<uint8_t> head;
-  if( hidden ) head = i3db_( F.header() );
-  else { const std::string t = F.header() + "---\n";  head.assign( t.begin() , t.end() ); }
+  if( hidden ) head = i3db_( t0 );
+  else { const std::string t = t0 + "---\n";  head.assign( t.begin() , t.end() ); }
   std::error_code ec;
   const int64_t size = (int64_t)std::filesystem::file_size( u8p( src ) , ec );
   if( ec ) throw Error( "cannotOpen" , "cannot read '" + src + "'" );

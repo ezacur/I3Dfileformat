@@ -71,6 +71,12 @@ internal static class Native
     [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
     public static extern int i3d_transform( I3DHandle f , [Out] double[] out16 );
     [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
+    public static extern int i3d_registration_has( I3DHandle f );                          // DF104
+    [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
+    public static extern IntPtr i3d_registration_target( I3DHandle f );
+    [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
+    public static extern int i3d_registration_transformation( I3DHandle f , [Out] double[] out16 );
+    [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
     public static extern int i3d_data_shape( I3DHandle f , out int ndims , [Out] long[] dims16 );
     [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
     public static extern IntPtr i3d_data_type( I3DHandle f );
@@ -100,6 +106,10 @@ internal static class Native
     public static extern int i3d_is_hidden( I3DHandle f );
     [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
     public static extern IntPtr i3d_hidden_text( I3DHandle f );
+    [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
+    public static extern int i3d_header_crc( I3DHandle f );
+    [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
+    public static extern IntPtr i3d_header_crc_message( I3DHandle f );
     [DllImport( Lib , CallingConvention = CallingConvention.Cdecl )]
     public static extern int i3d_anonymize( [MarshalAs( UnmanagedType.LPUTF8Str )] string src , [MarshalAs( UnmanagedType.LPUTF8Str )] string dst ,
                                             [MarshalAs( UnmanagedType.LPUTF8Str )] string profile );
@@ -226,6 +236,25 @@ public sealed class I3DFile : IDisposable
         }
     }
 
+    /// <summary>El corregistro (SPEC 3.3; 2026-12-01, la auditoria DF104): a que se corregistra
+    /// (registration.target), o null si el fichero no lo dice.</summary>
+    public string? RegistrationTarget => ( Native.i3d_registration_has( h ) & 1 ) != 0 ? Str( Native.i3d_registration_target( h ) ) : null;
+    /// <summary>La afin 4x4 [fila, columna] que lleva esta imagen hacia el target
+    /// (registration.transformation), o null si el fichero no la lleva (la identidad). No se
+    /// aplica: world_target = Reg_mi3d * Reg_i3d * Transform * [X; Y; Z; 1].</summary>
+    public double[,]? RegistrationTransformation
+    {
+        get
+        {
+            if( ( Native.i3d_registration_has( h ) & 2 ) == 0 ) return null;
+            var a = new double[16];
+            Check( Native.i3d_registration_transformation( h , a ) );
+            var m = new double[4, 4];
+            for( int r = 0 ; r < 4 ; r++ ) for( int c = 0 ; c < 4 ; c++ ) m[r, c] = a[4 * r + c];   // por filas
+            return m;
+        }
+    }
+
     // ------------------------------------------------------------ data
     /// <summary>La forma de data: i j k t c...</summary>
     public long[] Shape
@@ -249,6 +278,8 @@ public sealed class I3DFile : IDisposable
         "int32" => typeof( int ),   "uint32" => typeof( uint ),
         "int64" => typeof( long ),  "uint64" => typeof( ulong ),
         "single" => typeof( float ), "double" => typeof( double ),
+        // logical (2026-11-30, la auditoria DF112): bytes 0/1, como byte
+        "logical" => typeof( byte ),
         _ => throw new I3DException( "badType" , $"unknown type '{i3dType}'" ),
     };
 
@@ -418,6 +449,13 @@ public sealed class I3DFile : IDisposable
     /// <summary>La parte &lt;hidden&gt; de la cabecera (SPEC 1.2) tal cual, con sus
     /// comentarios; "" si no la hay. Lo que <see cref="Header"/> no ensena.</summary>
     public string HiddenText => Str( Native.i3d_hidden_text( h ) );
+
+    /// <summary>La suma de comprobacion de la cabecera en texto, headercrc (SPEC 2;
+    /// 2026-11-30, la auditoria FM115): 1 cuadra, 0 el fichero no la lleva, -1 NO cuadra.
+    /// Un fichero que no cuadra se lee igual: es un aviso, con su texto en
+    /// <see cref="HeaderCrcMessage"/> (que hacer: i3dtool reseal, o borrar la linea).</summary>
+    public int HeaderCrc => Native.i3d_header_crc( h );
+    public string HeaderCrcMessage => Str( Native.i3d_header_crc_message( h ) );
 
     /// <summary>Las claves info.* que estan A LA VISTA: las que empiezan una linea del
     /// texto de la cabecera tal cual (las de la parte oculta no estan en el). En un

@@ -8,6 +8,7 @@
 #include <vector>
 #include <cstdlib>
 #include <cstdint>
+#include <algorithm>
 
 struct mi3d_file {
   std::unique_ptr<i3d::Container> C;
@@ -131,6 +132,27 @@ int mi3d_compact( const char *path , int renumber , int64_t reserve , const char
   GUARD0( { path_( path );  i3d::mi3d::compact( path , renumber != 0 , reserve , s_( comment ) ); } );
 }
 
+int mi3d_reorder( const char *src , const char *dst , int n , const int *order , const char *comment ){
+  GUARD0( {
+    path_( src );  path_( dst );
+    if( n < 1 || !order ) throw i3d::Error( "badInput" , "no order" );
+    i3d::mi3d::reorder( src , dst , std::vector<int>( order , order + n ) , s_( comment ) );
+  } );
+}
+
+int mi3d_extract( const char *src , int n , const char *dst ){
+  GUARD0( { path_( src );  path_( dst );  i3d::mi3d::extract( src , n , dst ); } );
+}
+
+int mi3d_relabel( const char *path , int n , const char *tag , const char *note , const char *comment ){
+  GUARD0( {
+    path_( path );
+    const std::string t = s_( tag );               /* sin comas sueltas: GUARD0 es una macro */
+    const std::string o = s_( note );
+    i3d::mi3d::relabel( path , n , tag ? &t : nullptr , note ? &o : nullptr , s_( comment ) );
+  } );
+}
+
 } // extern "C"
 
 // ====================================================================== el escritor
@@ -142,6 +164,7 @@ struct mi3d_writer {
   std::string tag;                              // su etiqueta
   int64_t reserve = 0;  std::string comment;  bool lazykeep = false;
   std::map<int,std::string> notes;  std::string nhead;   // las notas de cada miembro (mi3d_set_note) y su titulo
+  i3d::Registration reg;                        // el corregistro del CONTENEDOR (DF104)
   std::string err , err_id;
 };
 
@@ -206,6 +229,12 @@ int mi3d_set_transform( mi3d_writer *m , const double rows16[16] ){ GUARD( m , {
 int mi3d_add_info_text( mi3d_writer *m , const char *key , const char *value , int visible , const char *comment ){
   GUARD( m , { if( !value ) throw i3d::Error( "badInput" , "NULL value" );  cur_( m ).add_info_text( s_( key ) , value , visible , s_( comment ) ); } );
 }
+int mi3d_add_info_template( mi3d_writer *m , const char *key , const char *value , int visible , const char *comment ){   // DF120
+  GUARD( m , { if( !value ) throw i3d::Error( "badInput" , "NULL value" );  cur_( m ).add_info_template( s_( key ) , value , visible , s_( comment ) ); } );
+}
+int mi3d_add_info_json( mi3d_writer *m , const char *key , const char *json , int visible , const char *comment ){
+  GUARD( m , { if( !json ) throw i3d::Error( "badInput" , "NULL json" );  cur_( m ).add_info_json( s_( key ) , json , visible , s_( comment ) ); } );
+}
 int mi3d_add_info_numbers( mi3d_writer *m , const char *key , const double *values , int64_t n , int visible , const char *comment ){
   GUARD( m , { if( n < 0 ) throw i3d::Error( "badInput" , "n < 0" );  cur_( m ).add_info_numbers( s_( key ) , values , (size_t)n , visible , s_( comment ) ); } );
 }
@@ -217,6 +246,14 @@ int mi3d_add_info_rows_text( mi3d_writer *m , const char *key , int64_t n , cons
     else cur_( m ).add_info_rows_text( s_( key ) , v , nullptr , visible );
   } );
 }
+int mi3d_add_info_rows_template( mi3d_writer *m , const char *key , int64_t n , const char **values , const char **comments , int visible ){   // DF120
+  GUARD( m , {
+    if( n < 0 || n > INT32_MAX ) throw i3d::Error( "badInput" , "n out of range" );
+    auto v = strs_( (int)n , values , "values" );
+    if( comments ){ auto c = strs_( (int)n , comments , "comments" );  cur_( m ).add_info_rows_template( s_( key ) , v , &c , visible ); }
+    else cur_( m ).add_info_rows_template( s_( key ) , v , nullptr , visible );
+  } );
+}
 int mi3d_add_info_rows_numbers( mi3d_writer *m , const char *key , int64_t n , const double *values , const char **comments , int visible ){
   GUARD( m , {
     if( n < 0 || n > INT32_MAX ) throw i3d::Error( "badInput" , "n out of range" );
@@ -224,6 +261,55 @@ int mi3d_add_info_rows_numbers( mi3d_writer *m , const char *key , int64_t n , c
     else cur_( m ).add_info_rows_numbers( s_( key ) , values , (size_t)n , nullptr , visible );
   } );
 }
+// enteros sin '.0' (2026-11-30, la auditoria MI122): i3d_add_info_integers / _rows_integers
+int mi3d_add_info_integers( mi3d_writer *m , const char *key , const double *values , int64_t n , int visible , const char *comment ){
+  GUARD( m , { if( n < 0 ) throw i3d::Error( "badInput" , "n < 0" );  cur_( m ).add_info_numbers( s_( key ) , values , (size_t)n , visible , s_( comment ) , true ); } );
+}
+int mi3d_add_info_rows_integers( mi3d_writer *m , const char *key , int64_t n , const double *values , const char **comments , int visible ){
+  GUARD( m , {
+    if( n < 0 || n > INT32_MAX ) throw i3d::Error( "badInput" , "n out of range" );
+    if( comments ){ auto c = strs_( (int)n , comments , "comments" );  cur_( m ).add_info_rows_numbers( s_( key ) , values , (size_t)n , &c , visible , true ); }
+    else cur_( m ).add_info_rows_numbers( s_( key ) , values , (size_t)n , nullptr , visible , true );
+  } );
+}
+// la headercrc del contenedor (FM115): 1 cuadra, 0 no la lleva, -1 no cuadra; -2 m NULL
+int mi3d_header_crc( mi3d_file *m ){ return m ? m->C->header_crc() : -2; }
+const char *mi3d_header_crc_message( mi3d_file *m ){ return m ? m->C->header_crc_message().c_str() : ""; }
+// el corregistro de la cabecera del contenedor (2026-12-01, la auditoria DF104)
+int mi3d_registration_has( mi3d_file *m ){
+  if( !m ) return -2;
+  const i3d::Registration &R = m->C->registration();
+  return ( R.has_target ? 1 : 0 ) | ( R.has_transformation ? 2 : 0 );
+}
+const char *mi3d_registration_target( mi3d_file *m ){ return m ? m->C->registration().target.c_str() : ""; }
+int mi3d_registration_transformation( mi3d_file *m , double out16[16] ){
+  GUARD( m , {
+    if( !out16 ) throw i3d::Error( "badInput" , "NULL out16" );
+    auto &A = m->C->registration().A;  for( int k = 0 ; k < 16 ; k++ ) out16[k] = A[k];
+  } );
+}
+// y al escribir: el del miembro en curso, o el del contenedor
+int mi3d_set_registration_target( mi3d_writer *m , const char *target ){
+  GUARD( m , { if( !target ) throw i3d::Error( "badInput" , "NULL target" );  cur_( m ).set_registration_target( target ); } );
+}
+int mi3d_set_registration_transformation( mi3d_writer *m , const double rows16[16] ){ GUARD( m , { cur_( m ).set_registration_transformation( rows16 ); } ); }
+int mi3d_set_container_registration_target( mi3d_writer *m , const char *target ){
+  GUARD( m , {
+    if( !target ) throw i3d::Error( "badInput" , "NULL target" );
+    i3d::Registration r;  r.has_target = true;  r.target = target;
+    (void)i3d::detail::registration_lines( r );                     // un texto valido (sin controles, UTF-8)
+    m->reg.has_target = true;  m->reg.target = target;
+  } );
+}
+int mi3d_set_container_registration_transformation( mi3d_writer *m , const double rows16[16] ){
+  GUARD( m , {
+    if( !rows16 ) throw i3d::Error( "badInput" , "NULL rows16" );
+    i3d::Registration r;  std::copy( rows16 , rows16 + 16 , r.A.begin() );  r.has_transformation = true;
+    (void)i3d::detail::registration_lines( r );                     // 12 finitos y la fila 4 = 0 0 0 1
+    m->reg.has_transformation = true;  m->reg.A = r.A;
+  } );
+}
+int mi3d_reseal( const char *path ){ GUARD0( { if( !path ) throw i3d::Error( "badInput" , "NULL path" );  i3d::mi3d::reseal( path ); } ); }
 int mi3d_add_comment( mi3d_writer *m , const char *text ){ GUARD( m , { cur_( m ).add_comment( s_( text ) ); } ); }
 int mi3d_set_thumbnail( mi3d_writer *m , const void *data , const char *type , int ndims , const int64_t *dims ){
   GUARD( m , { cur_( m ).set_thumbnail( data , i3d::type_from_name( s_( type ) ) , s_( type ) , dims_( ndims , dims ) ); } );
@@ -253,7 +339,7 @@ int mi3d_write( mi3d_writer *m , const char *path ){
     path_( path );
     flush_( m );
     for( auto &t : m->notes ) m->S[t.first-1].note = t.second;
-    i3d::mi3d::write( path , m->S , m->reserve , m->comment , m->lazykeep , m->nhead );
+    i3d::mi3d::write( path , m->S , m->reserve , m->comment , m->lazykeep , m->nhead , &m->reg );
   } );
 }
 
@@ -277,5 +363,26 @@ int mi3d_anonymize( const char *src , const char *dst , const char *profile , co
 }
 int mi3d_anonymize_preview( const char *src , const char *profile ){ return anon_( src , nullptr , profile , nullptr ); }
 const char *mi3d_anonymize_report( void ){ return g_report.c_str(); }
+
+static thread_local std::string g_ereport;
+static const char *where2_( char c ){ return c == 'V' ? "visible" : c == 'H' ? "hidden" : c == '+' ? "new" : "removed"; }
+static int medit_( const char *src , const char *dst , int n , const char *script , const char *comment ){
+  g_ereport.clear();
+  if( !src || !script ){ g_err = "mi3d_edit: NULL src or script";  g_err_id = "badInput";  return -1; }
+  try {
+    const i3d::edit::Script S = i3d::edit::Script::parse( script );
+    const auto C = dst ? i3d::mi3d::edit( src , dst , n , S , comment ? comment : "" ) : i3d::mi3d::edit_preview( src , n , S );
+    for( const auto &c : C ) g_ereport += std::to_string( c.member ) + "\t" + c.key + "\t" + where2_( c.from ) + "\t" + where2_( c.to ) + "\t" + ( c.value ? "value" : "" ) + "\n";
+    return 0;
+  }
+  catch( const i3d::Error &e ){ g_err = e.what(); g_err_id = e.id; return 1; }
+  catch( const std::exception &e ){ g_err = e.what(); g_err_id = "internal"; return 2; }
+}
+int mi3d_edit( const char *src , const char *dst , int n , const char *script , const char *comment ){
+  if( !dst ){ g_err = "mi3d_edit: NULL dst";  g_err_id = "badInput";  return -1; }
+  return medit_( src , dst , n , script , comment );
+}
+int mi3d_edit_preview( const char *src , int n , const char *script ){ return medit_( src , nullptr , n , script , nullptr ); }
+const char *mi3d_edit_report( void ){ return g_ereport.c_str(); }
 
 } // extern "C"

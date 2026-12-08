@@ -116,16 +116,130 @@ const Rule *Profile::match( const std::string &key ) const {
   const bool var = !key.empty() && key[0] == '$';
   for( const Rule &r : rules ){
     const bool rvar = !r.pattern.empty() && ( r.pattern[0] == '$' || ( r.kind == 2 && r.pattern.size() > 1 && r.pattern[1] == '$' ) );
-    if( r.kind == 2 ){
-      // una regex casa con una variable solo si lo dice ('/^\$.../'), si no '/.*/' las tocaria
-      if( var && r.pattern.find( "\\$" ) == std::string::npos ) continue;
-      if( std::regex_search( key , r.re ) ) return &r;
-      continue;
+    // std::regex de MSVC corta los casos patologicos lanzando regex_error (error_complexity,
+    // error_stack), que no es un i3d::Error: tumbaba el lote entero sin decir que fichero
+    // (2026-11-30, la auditoria FM122). Ahora es un error de ESTE fichero, con la clave y la
+    // regla; las claves tienen como mucho 1024 caracteres (el lector)
+    try {
+      if( r.kind == 2 ){
+        // una regex casa con una variable solo si lo dice ('/^\$.../'), si no '/.*/' las tocaria
+        if( var && r.pattern.find( "\\$" ) == std::string::npos ) continue;
+        if( std::regex_search( key , r.re ) ) return &r;
+        continue;
+      }
+      if( var != rvar ) continue;
+      if( r.kind == 0 ? key == r.pattern : std::regex_match( key , r.re ) ) return &r;
+    } catch( const std::regex_error &e ){
+      throw Error( "badProfile" , "profile line " + i2s( r.line ) + ": the pattern '" + r.pattern + "' cannot be applied to the key '" +
+                   key.substr( 0 , 80 ) + ( key.size() > 80 ? "...'" : "'" ) + " (" + e.what() + "); anchor the /regex/ (^...$)" );
     }
-    if( var != rvar ) continue;
-    if( r.kind == 0 ? key == r.pattern : std::regex_match( key , r.re ) ) return &r;
   }
   return nullptr;
+}
+
+// ====================================================================== guion
+// un valor de set, como lo escribiria la cabecera: una lista de textos "...", una
+// de numeros, o un JSON {...} / [...] (SPEC 7.1). Una variable: UN texto
+static bool rhs_ok_( const std::string &v , bool var , std::string &why ){
+  for( unsigned char c : v ) if( c < 32 || c == 127 ){ why = "control characters";  return false; }
+  if( !detail::utf8_valid( v ) ){ why = "not valid UTF-8";  return false; }
+  if( v.empty() ){ why = "no value";  return false; }
+  if( v[0] == '{' || v[0] == '[' ){
+    if( var ){ why = "a variable is a text";  return false; }
+    if( !detail::json_valid( v ) ){ why = "not valid JSON (one object or array)";  return false; }
+    return true;
+  }
+  if( v[0] == '"' ){
+    int n = 0;
+    for( size_t i = 0 ; i < v.size() ; ){
+      if( v[i] == ' ' || v[i] == '\t' ){ i++;  continue; }
+      if( v[i] != '"' ){ why = "after a text, only another text";  return false; }
+      size_t j = i + 1;
+      for( ; j < v.size() && v[j] != '"' ; j++ ) if( v[j] == '\\' && j + 1 < v.size() && ( v[j+1] == '"' || v[j+1] == '\\' ) ) j++;
+      if( j >= v.size() ){ why = "a text without its closing \"";  return false; }
+      n++;  i = j + 1;
+    }
+    if( var && n != 1 ){ why = "a variable is ONE text";  return false; }
+    // en el texto de un info.* un '$' es '$$' o una $VARIABLE$ (SPEC 2): un '$' suelto se
+    // leeria como un error (2026-11-30, la auditoria FM119: salia como 'internal' en la
+    // relectura). i3d_quote ya los dobla
+    if( !var )
+      for( size_t i = 0 ; i < v.size() ; i++ ){
+        if( v[i] != '$' ) continue;
+        if( i + 1 < v.size() && v[i+1] == '$' ){ i++;  continue; }
+        size_t j = i + 1;
+        while( j < v.size() && ( isalnum( (unsigned char)v[j] ) || v[j] == '_' ) ) j++;
+        if( j == i + 1 || j >= v.size() || v[j] != '$' ){ why = "a lone '$' (a literal $ is $$; i3d_quote doubles them)";  return false; }
+        i = j;
+      }
+    return true;
+  }
+  if( var ){ why = "a variable is a text \"...\"";  return false; }
+  for( size_t i = 0 ; i < v.size() ; ){
+    if( v[i] == ' ' || v[i] == '\t' ){ i++;  continue; }
+    size_t j = i;  while( j < v.size() && v[j] != ' ' && v[j] != '\t' ) j++;
+    const std::string t = v.substr( i , j - i );
+    char *end = nullptr;
+    const double x = std::strtod( t.c_str() , &end );
+    if( end != t.c_str() + t.size() || !std::isfinite( x ) ){ why = "'" + t + "' is not a number (a text goes between \" \")";  return false; }
+    i = j;
+  }
+  return true;
+}
+
+Script Script::parse( const std::string &text ){
+  Script S;
+  std::string prof;
+  std::map<std::string,int> moved;                   // la clave del perfil -> su linea
+  int ln = 0;
+  for( size_t a = 0 ; a <= text.size() ; ){
+    size_t b = text.find( '\n' , a );  if( b == std::string::npos ) b = text.size();
+    std::string l = trim_( text.substr( a , b - a ) );  a = b + 1;  ln++;
+    if( l.empty() || l[0] == '#' ) continue;
+    auto bad = [&]( const std::string &w ){ throw Error( "badScript" , "script line " + i2s( ln ) + ": " + w ); };
+    size_t sp = l.find_first_of( " \t" );
+    const std::string verb = l.substr( 0 , sp );
+    std::string rest = sp == std::string::npos ? "" : trim_( l.substr( sp ) );
+    std::string rhs;
+    if( verb == "set" ){
+      const size_t eq = rest.find( '=' );
+      if( eq == std::string::npos ) bad( "set KEY = VALUE" );
+      rhs = trim_( rest.substr( eq + 1 ) );
+      rest = trim_( rest.substr( 0 , eq ) );
+    } else if( verb != "visible" && verb != "hidden" && verb != "remove" ) bad( "'" + verb + "': the orders are set, visible, hidden and remove" );
+    // la clave: $NOMBRE$, o la de un info.* con o sin 'info.'
+    std::string k = rest;
+    if( k.compare( 0 , 5 , "info." ) == 0 ) k = k.substr( 5 );
+    const bool var = !k.empty() && k[0] == '$';
+    bool ok = !k.empty();
+    if( var ){
+      ok = k.size() > 2 && k.back() == '$';
+      for( size_t i = 1 ; ok && i + 1 < k.size() ; i++ ) ok = isalnum( (unsigned char)k[i] ) || k[i] == '_';
+    } else {
+      for( char c : k ) if( !( isalnum( (unsigned char)c ) || c == '_' || c == '.' ) ) ok = false;
+      ok = ok && k.front() != '.' && k.back() != '.' && k.find( ".." ) == std::string::npos;
+    }
+    if( !ok ) bad( "'" + rest + "' is not a key (letters, digits, _ and ., or $NAME$)" );
+    const std::string full = var ? k : "info." + k;
+    if( verb == "set" ){
+      std::string why;
+      if( !rhs_ok_( rhs , var , why ) ) bad( full + ": " + why );
+      if( S.sets.count( full ) ) bad( full + " is set twice" );
+      S.sets[full] = rhs;
+    } else {
+      if( moved.count( k ) ) bad( full + " already has an order (line " + i2s( moved[k] ) + ")" );
+      moved[k] = ln;
+      prof += verb + " " + k + "\n";
+    }
+  }
+  for( const auto &kv : S.sets ){
+    const std::string k = kv.first[0] == '$' ? kv.first : kv.first.substr( 5 );
+    auto m = moved.find( k );
+    if( m != moved.end() && prof.find( "remove " + k + "\n" ) != std::string::npos )
+      throw Error( "badScript" , "script line " + i2s( m->second ) + ": " + kv.first + " is set and removed" );
+  }
+  S.moves = Profile::parse( prof );
+  return S;
 }
 
 // ====================================================================== entradas
@@ -158,6 +272,30 @@ static std::vector<std::string> split_( const std::string &t ){
     L.push_back( l );  a = b + 1;
   }
   return L;
+}
+// lo de antes de un '#' fuera de comillas (con los escapes \" y \\ de SPEC 2)
+static std::string strip_comment_( const std::string &s ){
+  bool q = false;
+  for( size_t i = 0 ; i < s.size() ; i++ ){
+    if( q && s[i] == '\\' && i + 1 < s.size() && ( s[i+1] == '"' || s[i+1] == '\\' ) ){ i++;  continue; }
+    if( s[i] == '"' ) q = !q;
+    else if( s[i] == '#' && !q ) return s.substr( 0 , i );
+  }
+  return s;
+}
+// las cadenas entre comillas de un valor, sin sus escapes (FM101); false si no hay ninguna
+static bool quoted_( const std::string &v , std::vector<std::string> &out ){
+  out.clear();
+  for( size_t i = 0 ; i < v.size() ; i++ ){
+    if( v[i] != '"' ) continue;
+    std::string s;
+    for( i++ ; i < v.size() && v[i] != '"' ; i++ ){
+      if( v[i] == '\\' && i + 1 < v.size() && ( v[i+1] == '"' || v[i+1] == '\\' ) ) i++;
+      s += v[i];
+    }
+    out.push_back( s );
+  }
+  return !out.empty();
 }
 static bool blank_( const std::string &l ){ return l.find_first_not_of( " \t" ) == std::string::npos; }
 static bool title_( const std::string &l ){ return l.compare( 0 , 5 , "# -- " ) == 0; }
@@ -219,7 +357,7 @@ static std::string shift_( const std::string &l , int64_t delta , int64_t *minof
     }
     if( c == '"' ){ inq = true;  out += c;  continue; }
     if( c == '#' && !ind ){ out += l.substr( i );  break; }          // un comentario
-    if( c == '<' ){ ind = true;  hid = l.compare( i + 1 , 6 , "hidden" ) == 0;  out += c;  continue; }
+    if( c == '<' ){ ind = true;  hid = l.compare( i + 1 , 6 , "hidden" ) == 0 || l.compare( i + 1 , 6 , "folded" ) == 0;  out += c;  continue; }
     if( c == '>' ){ ind = false;  out += c;  continue; }
     if( c == '@' && ind && !hid && i + 1 < l.size() && isdigit( (unsigned char)l[i+1] ) ){
       size_t j = i + 1;  while( j < l.size() && isdigit( (unsigned char)l[j] ) ) j++;
@@ -262,7 +400,7 @@ static std::vector<std::string> titles_( const std::vector<U> &E ){
   return R;
 }
 
-Plan plan( const File &F , const Profile &P ){
+Plan plan( const File &F , const Profile &P , const std::map<std::string,std::string> *sets ){
   Plan out;
   std::vector<U> E;
   std::string first;
@@ -275,6 +413,22 @@ Plan plan( const File &F , const Profile &P ){
   for( size_t i = 0 ; i < nV ; i++ ) if( E[i].key == "header" ){
     E[i].to = '-';
     if( i + 1 < nV ) E[i+1].pre.insert( E[i+1].pre.begin() , E[i].pre.begin() , E[i].pre.end() );
+  }
+
+  // 1b. los valores de set: el de una clave que existe se cambia en su sitio (sus
+  // continuaciones fuera); una que no existe se anade, a la vista (una variable,
+  // a la oculta), en el bloque sin titulo
+  std::set<std::string> setk , added;
+  if( sets ) for( const auto &kv : *sets ){
+    const std::string line = kv.first + " = " + kv.second;
+    bool found = false;
+    for( U &u : E ) if( ( u.info || u.var ) && u.key == kv.first ){ u.lines.assign( 1 , line );  found = true;  break; }
+    if( !found ){
+      U u;  u.key = kv.first;  u.info = kv.first.compare( 0 , 5 , "info." ) == 0;  u.var = !u.info;
+      u.part = u.to = u.var ? 'H' : 'V';  u.order = E.size();  u.lines.push_back( line );
+      E.push_back( u );  added.insert( kv.first );
+    }
+    setk.insert( kv.first );
   }
 
   // 2. a donde va cada uno
@@ -302,8 +456,10 @@ Plan plan( const File &F , const Profile &P ){
     for( size_t j = i + 1 ; j < E.size() && E[j].part == E[i].part ; j++ )
       if( E[j].to != '-' ){ E[j].pre.insert( E[j].pre.begin() , E[i].pre.begin() , E[i].pre.end() );  break; }
   }
-  for( const U &u : E ) if( ( u.info || u.var ) && u.to != u.part ){
-    Change c;  c.key = u.info ? u.key.substr( 5 ) : u.key;  c.from = u.part;  c.to = u.to;
+  for( const U &u : E ) if( u.info || u.var ){
+    const bool sv = setk.count( u.key ) > 0;
+    if( u.to == u.part && !sv ) continue;
+    Change c;  c.key = u.info ? u.key.substr( 5 ) : u.key;  c.from = added.count( u.key ) ? '+' : u.part;  c.to = u.to;  c.value = sv;
     out.changes.push_back( c );
   }
 
@@ -373,14 +529,37 @@ Plan plan( const File &F , const Profile &P ){
     for( const std::string &l : u->lines ) HV.push_back( shift_( l , delta , nullptr ) );
   }
   if( anyH ){
-    const std::string h = "header = <hidden @0:" + i2s( (int64_t)z.size() - 1 ) + ">  # the rest of the header";
+    const std::string h = "header = <folded @0:" + i2s( (int64_t)z.size() - 1 ) + ">  # the rest of the header";   // DF107
     // justo delante de la linea del primer bloque de data, como el escritor (los
     // comentarios de encima del bloque quedan encima de esta linea)
     size_t p = HV.size();
     for( size_t i = 0 ; i < HV.size() ; i++ ) if( HV[i].compare( 0 , 4 , "data" ) == 0 ){ p = i;  break; }
     HV.insert( HV.begin() + (std::ptrdiff_t)p , h );
   }
-  std::string text = first + "\n";
+  // FM101: el comentario de la primera linea ('I3D01  # 012.descripcion (plano)', el de
+  // write_I3D) repite valores de info.*; si cita uno que deja de estar a la vista, se quita
+  for( const U &u : E ){
+    if( !u.info || u.part != 'V' || u.to == 'V' ) continue;
+    for( const std::string &l : u.lines ){
+      const size_t eq = l.find( '=' );  if( eq == std::string::npos ) continue;
+      std::vector<std::string> s;
+      if( !quoted_( strip_comment_( l.substr( eq + 1 ) ) , s ) ) continue;
+      for( std::string &x : s ){
+        const size_t a = x.find_first_not_of( " \t" ) , b = x.find_last_not_of( " \t" );
+        if( a == std::string::npos || b - a + 1 < 2 ) continue;
+        out.unseen.push_back( x.substr( a , b - a + 1 ) );
+      }
+    }
+  }
+  {
+    const size_t h = strip_comment_( first ).size();
+    if( h < first.size() ){
+      const std::string c = first.substr( h );
+      for( const std::string &x : out.unseen ) if( c.find( x ) != std::string::npos ){ first = first.substr( 0 , h );  out.first_comment_dropped = true;  break; }
+      while( !first.empty() && ( first.back() == ' ' || first.back() == '\t' ) ) first.pop_back();
+    }
+  }
+  std::string text = detail::magic_line( first ) + "\n";       // 'I3D' -> 'I3D01' (DF102)
   for( const std::string &l : HV ) text += l + "\n";
   if( !GV.empty() || !tailV.empty() ){
     text += "\n";
@@ -391,6 +570,7 @@ Plan plan( const File &F , const Profile &P ){
     for( const std::string &c : tailV ) text += c + "\n";
   }
   text += "\n";
+  text = detail::seal_header( text );                      // FM115: la headercrc, rehecha
   if( !detail::utf8_valid( text ) ) throw Error( "badHeader" , "the new header is not valid UTF-8" );
 
   if( F.hidden() ) out.head = detail::i3db_header( text );
@@ -400,6 +580,16 @@ Plan plan( const File &F , const Profile &P ){
   out.tail.file = F.path();
   out.tail.off = F.window_base() + F.binary_start() + oldStart;
   out.tail.len = bin - oldStart;
+  // FM111: el bloque <folded> viejo, si no era el primero del binario, cae dentro de tail
+  for( const Entry &e : F.entries() ){
+    if( e.key != "header" || e.line <= 0 ) continue;
+    const Descriptor d = File::parse_descriptor( e.value , e.line );
+    if( d.offset < 0 ) break;
+    const int64_t a = std::max<int64_t>( d.offset , oldStart );
+    const int64_t b = std::min<int64_t>( d.length == Descriptor::LEN_EOF || d.length < 0 ? bin : d.offset + d.length , bin );
+    if( b > a ){ out.wipe_off = a - oldStart;  out.wipe_len = b - a; }
+    break;
+  }
   return out;
 }
 
@@ -418,29 +608,50 @@ static std::vector<uint8_t> raw_( const std::string &path , int64_t off , int64_
 
 // G (el fichero nuevo) frente a F: lo mismo salvo las info.* que se quitan, y los
 // bloques con los mismos bytes (el principio y el final de cada uno)
-static void check_( const File &F , const File &G , const std::vector<Change> &ch ){
+static void check_( const File &F , const File &G , const std::vector<Change> &ch , const std::map<std::string,std::string> *sets ){
   std::set<std::string> gone;
   for( const Change &c : ch ) if( c.to == '-' ) gone.insert( c.key[0] == '$' ? c.key : "info." + c.key );
-  auto bad = [&]( const std::string &w ){ throw Error( "internal" , "anonymize: the new file differs from the original in " + w + ": nothing written" ); };
+  auto bad = [&]( const std::string &w ){ throw Error( "internal" , "edit: the new file differs from what was asked in " + w + ": nothing written" ); };
+  // los set: releido, cada uno con exactamente su valor, y un info.* que se lee
+  std::vector<std::pair<std::string,std::string>> add;
+  if( sets ) for( const auto &kv : *sets ){
+    bool inF = false;
+    for( const Entry &e : F.entries() ) if( e.key == kv.first ){ inF = true;  break; }
+    if( !inF ) add.push_back( kv );
+    if( kv.first.compare( 0 , 5 , "info." ) == 0 )
+      for( const Info &I : G.infos() ) if( "info." + I.name == kv.first && I.kind == 'e' ) bad( kv.first + " (" + I.err + ")" );
+  }
   if( G.data_shape() != F.data_shape() || G.data_type() != F.data_type() ) bad( "data" );
   for( char g : { 'X' , 'Y' , 'Z' , 'T' } ) if( G.grid( g ) != F.grid( g ) ) bad( std::string( "grid " ) + g );
   if( G.transform() != F.transform() ) bad( "transform" );
   // las entradas: las mismas (salvo las que se quitan y 'header'), con el mismo valor
   // salvo los @ de los descriptores
   std::vector<const Entry*> a , b;
-  for( const Entry &e : F.entries() ) if( e.key != "header" && !gone.count( e.key ) ) a.push_back( &e );
-  for( const Entry &e : G.entries() ) if( e.key != "header" ) b.push_back( &e );
-  if( a.size() != b.size() ) bad( "the number of entries" );
+  // (y 'headercrc', que se rehace: FM115; la nueva tiene que cuadrar)
+  if( G.header_crc() != 1 ) bad( "headercrc" );
+  for( const Entry &e : F.entries() ) if( e.key != "header" && e.key != "headercrc" && !gone.count( e.key ) ) a.push_back( &e );
+  for( const Entry &e : G.entries() ) if( e.key != "header" && e.key != "headercrc" ) b.push_back( &e );
+  if( a.size() + add.size() != b.size() ) bad( "the number of entries" );
   auto norm = []( const std::string &v ){ return shift_( v , 0 , nullptr ); };
+  for( const auto &kv : add ){
+    const Entry *m = nullptr;
+    for( const Entry *x : b ) if( x->key == kv.first && x->subs.empty() ){ m = x;  break; }
+    if( !m || trim_( m->value ) != trim_( kv.second ) ) bad( kv.first );
+  }
   std::vector<std::pair<Descriptor,Descriptor>> blocks;
   for( const Entry *e : a ){
     const Entry *m = nullptr;
     for( const Entry *x : b ) if( x->key == e->key && x->subs == e->subs ){ m = x;  break; }
     if( !m ) bad( e->key );
+    if( sets && sets->count( e->key ) ){
+      if( trim_( m->value ) != trim_( sets->at( e->key ) ) ) bad( e->key );
+      continue;
+    }
     const bool desc = e->value.find( '@' ) != std::string::npos && e->value.find( '<' ) != std::string::npos && ( e->key == "data" || e->key == "thumbnail" );
     if( desc ){
       const Descriptor d1 = File::parse_descriptor( e->value , 0 ) , d2 = File::parse_descriptor( m->value , 0 );
       if( d1.encoding != d2.encoding || d1.type != d2.type || d1.shape != d2.shape || d1.has_crc != d2.has_crc || d1.crc != d2.crc ||
+          d1.has_crc0 != d2.has_crc0 || d1.crc0 != d2.crc0 || d1.shuffle != d2.shuffle ||
           ( d1.length >= 0 && d1.length != d2.length ) ) bad( e->key + e->subs );
       blocks.push_back( { d1 , d2 } );
     } else {
@@ -461,17 +672,29 @@ static void check_( const File &F , const File &G , const std::vector<Change> &c
   }
 }
 
-void commit( const File &F , const Plan &p , const std::string &dst ){
+void commit( const File &F , const Plan &p , const std::string &dst , const std::map<std::string,std::string> *sets ){
   const std::string tmp = dst + ".anonymize.tmp";
   struct Rm { std::string p; bool keep = false; ~Rm(){ if( !keep ){ std::error_code ec;  std::filesystem::remove( detail::fs_path( p ) , ec ); } } } rm{ tmp };
   std::vector<detail::Chunk> ch;
   detail::Chunk h;  h.b = &p.head;  ch.push_back( h );
   if( !p.hidden.empty() ){ detail::Chunk z;  z.b = &p.hidden;  ch.push_back( z ); }
-  if( p.tail.len > 0 ) ch.push_back( p.tail );
+  std::vector<uint8_t> zeros;
+  if( p.tail.len > 0 && p.wipe_off >= 0 && p.wipe_len > 0 && p.wipe_off + p.wipe_len <= p.tail.len ){
+    // FM111: el <folded> viejo, a cero (sus @ no cambian: el tramo ocupa lo mismo)
+    detail::Chunk t1 = p.tail , t2 = p.tail;
+    t1.len = p.wipe_off;
+    t2.off = p.tail.off + p.wipe_off + p.wipe_len;  t2.len = p.tail.len - p.wipe_off - p.wipe_len;
+    zeros.assign( (size_t)p.wipe_len , 0 );
+    detail::Chunk z;  z.b = &zeros;  z.len = p.wipe_len;
+    if( t1.len > 0 ) ch.push_back( t1 );
+    ch.push_back( z );
+    if( t2.len > 0 ) ch.push_back( t2 );
+  }
+  else if( p.tail.len > 0 ) ch.push_back( p.tail );
   detail::write_atomic( tmp , ch );
   {
     File G( tmp );
-    check_( F , G , p.changes );
+    check_( F , G , p.changes , sets );
   }
   std::error_code ec;
   std::filesystem::rename( detail::fs_path( tmp ) , detail::fs_path( dst ) , ec );
@@ -479,15 +702,35 @@ void commit( const File &F , const Plan &p , const std::string &dst ){
   rm.keep = true;
 }
 
+// un Lazy con rutas relativas no puede ir a otra carpeta (SPEC 14.8; 2026-11-30, la auditoria
+// FM108: anonymize y edit lo escribian, con sus referencias rotas)
+static void lazy_folder_( const File &F , const std::string &src , const std::string &dst ){
+  if( detail::lazy_relative( F.entries() ) && detail::folder_key( src ) != detail::folder_key( dst ) )
+    throw Error( "lazyFolder" , "'" + src + "' is Lazy with RELATIVE paths: from the folder of '" + dst + "' they would not resolve (SPEC 14.8). Write it next to the original." );
+}
+
 std::vector<Change> anonymize( const std::string &src , const std::string &dst , const Profile &P ){
   Plan p;
   {
     File F( src );
+    lazy_folder_( F , src , dst );
     p = plan( F , P );
     commit( F , p , dst );
   }
   return p.changes;
 }
+
+std::vector<Change> apply( const std::string &src , const std::string &dst , const Script &S ){
+  Plan p;
+  {
+    File F( src );
+    lazy_folder_( F , src , dst );
+    p = plan( F , S.moves , &S.sets );
+    commit( F , p , dst , &S.sets );
+  }
+  return p.changes;
+}
+std::vector<Change> apply_preview( const File &F , const Script &S ){ return plan( F , S.moves , &S.sets ).changes; }
 
 } // namespace edit
 } // namespace i3d

@@ -12,6 +12,11 @@
 #include <filesystem>
 #include <algorithm>
 #include <set>
+#include <thread>
+#include <chrono>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace i3d {
 namespace mi3d {
@@ -29,6 +34,17 @@ struct M {
   std::vector<bool> vis;                    // cada una, a la vista (y el fichero no es I3Db)
   bool lazyrel = false;                     // un <dicom> con ruta relativa
   std::vector<std::string> note;            // su NOTA: lineas de comentario en la cabecera (SPEC 14.7)
+};
+
+// lo de la cabecera del contenedor que no es de los miembros y hay que conservar al
+// reescribirla: el titulo de las notas y el corregistro (2026-12-01, la auditoria DF104:
+// registration.* del contenedor; append, remove, compact, anonymize, edit... lo conservan)
+struct Head {
+  std::string nhead;
+  Registration reg;
+  Head(){}
+  Head( const std::string &s ) : nhead( s ) {}
+  Head( const char *s ) : nhead( s ) {}
 };
 
 // una nota: sus lineas (separadas por LF), sin otros caracteres de control, sin
@@ -51,50 +67,7 @@ static std::string note_head_( const std::string &t ){
   return a == std::string::npos ? std::string( "notes" ) : h.substr( a , b - a + 1 );
 }
 
-// un valor "..." sin las comillas ni los escapes; si no es una cadena, tal cual
-static std::string unq_( const std::string &v ){
-  size_t a = v.find_first_not_of( " \t" ) , b = v.find_last_not_of( " \t" );
-  if( a == std::string::npos ) return v;
-  const std::string t = v.substr( a , b - a + 1 );
-  if( t.size() < 2 || t.front() != '"' || t.back() != '"' ) return v;
-  std::string s;
-  for( size_t i = 1 ; i + 1 < t.size() ; i++ ){
-    if( t[i] == '\\' && i + 2 < t.size() && ( t[i+1] == '"' || t[i+1] == '\\' ) ) i++;
-    s += t[i];
-  }
-  return s;
-}
-
-// algun <dicom> con una ruta RELATIVA (en el contenedor se resuelve desde SU
-// carpeta, SPEC 14.2). Con las $VARIABLES$ del fichero; una que no define se da
-// al abrir: no se sabe, no cuenta
-static bool lazyrel_( const std::vector<Entry> &E ){
-  std::map<std::string,std::string> vars;
-  for( const Entry &e : E ) if( e.key.size() > 1 && e.key[0] == '$' ) vars[e.key] = unq_( e.value );
-  for( const Entry &e : E ){
-    if( e.key != "data" || e.value.find( "<dicom" ) == std::string::npos ) continue;
-    const size_t q0 = e.value.find( '"' );
-    if( q0 == std::string::npos ) continue;
-    std::string p;  size_t i = q0 + 1;
-    for( ; i < e.value.size() && e.value[i] != '"' ; i++ ){
-      if( e.value[i] == '\\' && i + 1 < e.value.size() && ( e.value[i+1] == '"' || e.value[i+1] == '\\' ) ) i++;
-      p += e.value[i];
-    }
-    std::string out;  bool known = true;
-    for( size_t k = 0 ; k < p.size() && known ; ){
-      if( p[k] != '$' ){ out += p[k++];  continue; }
-      if( k + 1 < p.size() && p[k+1] == '$' ){ out += '$';  k += 2;  continue; }
-      const size_t j = p.find( '$' , k + 1 );
-      if( j == std::string::npos ){ known = false;  break; }
-      auto v = vars.find( p.substr( k , j - k + 1 ) );
-      if( v == vars.end() ){ known = false;  break; }
-      out += v->second;  k = j + 1;
-    }
-    const bool abs = ( out.size() >= 2 && isalpha( (unsigned char)out[0] ) && out[1] == ':' ) || ( !out.empty() && ( out[0] == '/' || out[0] == '\\' ) );
-    if( known && !abs ) return true;
-  }
-  return false;
-}
+static bool lazyrel_( const std::vector<Entry> &E ){ return detail::lazy_relative( E ); }
 
 static M member_( const File &S , const std::string &tag , const detail::Chunk &src ){
   M m;  m.tag = tag;  m.src = src;
@@ -151,29 +124,33 @@ static std::vector<uint8_t> hide_( const std::vector<std::string> &H ){
 
 static std::string tagsp_( const std::string &t ){ return t.empty() ? "" : t + " "; }
 
-// la cabecera rellena hasta R bytes con la reserva: '#' espacios LF '---' LF.
-// R < 0: la justa, con la reserva minima. Vacia si no cabe en R
+// la cabecera rellena hasta R bytes con la reserva: '#' espacios LF, la headercrc (21 bytes,
+// 2026-11-30, la auditoria FM115: la del contenedor con la misma regla que la de un .i3d) y
+// '---' LF. R < 0: la justa, con la reserva minima. Vacia si no cabe en R
 static std::string text_( const std::vector<M> &L , int N , const std::string &comment , const std::vector<std::string> &V ,
-                          int64_t ha , int64_t hb , int64_t R , const std::string &nhead ){
+                          int64_t ha , int64_t hb , int64_t R , const Head &hd ){
   std::vector<std::string> lines = { comment.empty() ? std::string( "MI3D" ) : "MI3D  # " + comment };
   std::vector<std::string> D;  size_t w = 0;
   for( const M &m : L ){ D.push_back( "i3d(" + i2s( m.n ) + ") = <i3d @" + i2s( m.at ) + ":" + i2s( m.at + m.src.len - 1 ) + ">" );  w = std::max( w , D.back().size() ); }
   for( size_t i = 0 ; i < L.size() ; i++ ) lines.push_back( D[i] + std::string( w - D[i].size() , ' ' ) + "  # " + tagsp_( L[i].tag ) + "[ " + L[i].dims + " ]" );
   int maxn = 0;  for( const M &m : L ) maxn = std::max( maxn , m.n );
   if( N > 0 && maxn < N ) lines.push_back( "i3d(" + i2s( N ) + ") = <missing>" );
+  // el corregistro del contenedor (SPEC 14.1, 3.3; DF104), detras de los miembros
+  const std::vector<std::string> RL = detail::registration_lines( hd.reg );
+  if( !RL.empty() ){ lines.push_back( "" );  lines.insert( lines.end() , RL.begin() , RL.end() ); }
   // las NOTAS (SPEC 14.7): "# -- <titulo>", y de cada miembro con nota sus lineas,
   // la primera tras su i3d(n), todas desde la misma columna
   size_t wn = 0;
   for( const M &m : L ) if( !m.note.empty() ) wn = std::max( wn , ( "i3d(" + i2s( m.n ) + ")" ).size() );
   if( wn > 0 ){
-    lines.push_back( "" );  lines.push_back( "# -- " + note_head_( nhead ) );
+    lines.push_back( "" );  lines.push_back( "# -- " + note_head_( hd.nhead ) );
     for( const M &m : L ){
       const std::string t = "i3d(" + i2s( m.n ) + ")";
       for( size_t i = 0 ; i < m.note.size() ; i++ )
         lines.push_back( "#  " + ( i == 0 ? t + std::string( wn - t.size() , ' ' ) : std::string( wn , ' ' ) ) + "  " + m.note[i] );
     }
   }
-  if( ha >= 0 ){ lines.push_back( "" );  lines.push_back( "header = <hidden @" + i2s( ha ) + ":" + i2s( hb ) + ">  # the rest of the header" ); }
+  if( ha >= 0 ){ lines.push_back( "" );  lines.push_back( "header = <folded @" + i2s( ha ) + ":" + i2s( hb ) + ">  # the rest of the header" ); }   // <folded>: DF107
   if( !V.empty() ){ lines.push_back( "" );  lines.push_back( "# -- common to every stack" );  lines.insert( lines.end() , V.begin() , V.end() ); }
   std::string c;  for( const auto &l : lines ) c += l + "\n";
   // lo que el lector exige (SPEC 1), ANTES de escribir nada: un comment, una etiqueta
@@ -181,10 +158,13 @@ static std::string text_( const std::vector<M> &L , int N , const std::string &c
   // remove reescriben la cabecera en su sitio)
   if( !detail::utf8_valid( c ) )
     throw Error( "badInput" , "the comment, a tag or a note is not valid UTF-8: nothing written" );
-  if( R < 0 ) R = (int64_t)c.size() + 6;
-  const int64_t pad = R - (int64_t)c.size() - 6;               // '#' pad LF '---' LF
+  const int64_t CRCL = 21;                                     // 'headercrc = xxxxxxxx' LF
+  if( R < 0 ) R = (int64_t)c.size() + 6 + CRCL;
+  const int64_t pad = R - (int64_t)c.size() - 6 - CRCL;        // '#' pad LF headercrc '---' LF
   if( pad < 0 ) return "";
-  return c + "#" + std::string( (size_t)pad , ' ' ) + "\n---\n";
+  const std::string h = detail::seal_header( c + "#" + std::string( (size_t)pad , ' ' ) + "\n" );
+  if( (int64_t)h.size() + 4 != R ) throw Error( "internal" , "mi3d: the header with its headercrc is not of its length" );
+  return h + "---\n";
 }
 
 // los separadores del escritor amable, delante y detras de cada miembro
@@ -194,7 +174,7 @@ static std::string close_sep_( const M &m ){ return "\n++++++ # " + m.tag + "\n"
 // el .mi3d entero, todo o nada. El binario: cada miembro entre sus separadores y
 // el bloque <hidden> del resumen el ULTIMO. Los offsets son del binario, asi que la
 // cabecera no depende de su propia longitud: R = la justa + la reserva
-static void write_full_( const std::string &f , std::vector<M> L , int N , int64_t reserve , const std::string &comment , const std::string &nhead ){
+static void write_full_( const std::string &f , std::vector<M> L , int N , int64_t reserve , const std::string &comment , const Head &nhead ){
   std::vector<std::string> V , H;
   summary_( L , V , H );
   const std::vector<uint8_t> hb = hide_( H );
@@ -219,14 +199,7 @@ static void write_full_( const std::string &f , std::vector<M> L , int N , int64
   detail::write_atomic( f , ch );
 }
 
-static std::string folder_( const std::string &f ){
-  std::error_code ec;
-  std::filesystem::path p = std::filesystem::weakly_canonical( std::filesystem::u8path( f ) , ec );   // sin \?\: se compara
-  if( ec ) p = std::filesystem::absolute( std::filesystem::u8path( f ) , ec );
-  std::string s = p.parent_path().u8string();
-  std::transform( s.begin() , s.end() , s.begin() , []( unsigned char c ){ return (char)tolower( c ); } );
-  return s;
-}
+static std::string folder_( const std::string &f ){ return detail::folder_key( f ); }
 
 // los miembros nuevos, de ficheros .i3d. Un "" es un hueco (no da miembro). Un
 // Lazy con rutas relativas de OTRA carpeta es un error: en el contenedor se
@@ -323,11 +296,13 @@ std::map<int,std::vector<std::string>> notes( const Container &C , std::string &
 
 // los miembros PRESENTES de un .mi3d, en orden de n; su src es su rango en f; y
 // el titulo de sus notas
-static std::vector<M> load_( const std::string &f , int &N , std::unique_ptr<Container> &C , std::string &nhead ){
+static std::vector<M> load_( const std::string &f , int &N , std::unique_ptr<Container> &C , Head &hd ){
+  std::string &nhead = hd.nhead;
   C.reset( new Container( f ) );
   N = C->count();
   const auto T = tags( *C );
   const auto NT = notes( *C , nhead );
+  hd.reg = C->registration();                                 // DF104: se conserva
   std::vector<M> L;
   for( int n = 1 ; n <= N ; n++ ){
     if( !C->present( n ) ) continue;
@@ -358,12 +333,17 @@ static std::string comment_( const std::string &c , const char *who , size_t k )
 //   3. la cabecera, EN SU SITIO, con la reserva ajustada a la misma longitud R.
 // Si la cabecera nueva no cabe en R: el fichero entero, con una reserva nueva.
 // keephidden: si el <hidden> nuevo es IGUAL al de ahora, se queda donde esta
+// zero: rangos [off, off+len) del FICHERO que quedan sin referencia (los miembros quitados):
+// se ponen a cero al final (2026-11-30, la auditoria DF123: un miembro quitado seguia entero,
+// con su PatientID legible, hasta compactar). Y el bloque <folded> viejo, si se reemplaza
 static bool commit_( const std::string &f , const Container &C , std::vector<M> L , int N , int64_t reserve ,
-                     const std::string &comment , bool keephidden , const std::string &nhead ){
+                     const std::string &comment , bool keephidden , const Head &nhead ,
+                     std::vector<std::pair<int64_t,int64_t>> zero = {} ){
   const int64_t R = C.binary_start();
   std::error_code ec;
   int64_t pos = (int64_t)std::filesystem::file_size( u8p( f ) , ec ) - R;     // el final, desde el binario
   if( ec ) throw Error( "cannotOpen" , "cannot read '" + f + "'" );
+  const int64_t pos0 = pos;
   std::vector<std::string> V , H;
   summary_( L , V , H );
   const std::vector<uint8_t> hb = hide_( H );
@@ -386,7 +366,7 @@ static bool commit_( const std::string &f , const Container &C , std::vector<M> 
     for( const Entry &e : C.entries() ){
       if( e.key != "header" ) continue;
       const Descriptor d = File::parse_descriptor( e.value , e.line );
-      if( d.encoding != "hidden" || d.offset < 0 || d.length < 0 ) break;
+      if( !detail::is_folded( d.encoding ) || d.offset < 0 || d.length < 0 ) break;
       if( keephidden && d.length == (int64_t)hb.size() ){
         std::ifstream s( u8p( f ) , std::ios::binary );
         s.seekg( R + d.offset );
@@ -394,6 +374,7 @@ static bool commit_( const std::string &f , const Container &C , std::vector<M> 
         s.read( (char*)old.data() , (std::streamsize)old.size() );
         if( s.gcount() == d.length && old == hb ){ same = true;  ha = d.offset;  hz = d.offset + d.length - 1; }
       }
+      if( !same ) zero.push_back( { R + d.offset , d.length } );
       break;
     }
     if( !same ){ ha = pos;  hz = pos + (int64_t)hb.size() - 1;  detail::Chunk h;  h.b = &hb;  app.push_back( h ); }
@@ -409,23 +390,10 @@ static bool commit_( const std::string &f , const Container &C , std::vector<M> 
     std::fstream o( u8p( f ) , std::ios::binary | std::ios::in | std::ios::out );
     if( !o ) throw Error( "cannotOpen" , "cannot write '" + f + "'" );
     o.seekp( 0 , std::ios::end );
-    for( const detail::Chunk &c : app ){
-      if( c.b ) o.write( (const char*)c.b->data() , (std::streamsize)c.b->size() );
-      else {
-        std::ifstream s( u8p( c.file ) , std::ios::binary );
-        if( !s ) throw Error( "cannotOpen" , "cannot read '" + c.file + "'" );
-        s.seekg( c.off );
-        std::vector<char> buf( 1 << 26 );
-        for( int64_t left = c.len ; left > 0 ; ){
-          const int64_t k = std::min<int64_t>( left , (int64_t)buf.size() );
-          s.read( buf.data() , (std::streamsize)k );
-          if( s.gcount() != k ) throw Error( "cannotOpen" , "'" + c.file + "' ends early" );
-          o.write( buf.data() , (std::streamsize)k );
-          left -= k;
-        }
-      }
-      if( !o ) throw Error( "cannotOpen" , "cannot write '" + f + "' (disk full?)" );
-    }
+    // donde se calculo que iria (pos): el final de AHORA tiene que ser el que se leyo
+    // (FM123: con el bloqueo, nadie mas escribe entre medias; si no, mejor fallar)
+    if( (int64_t)o.tellp() - R != pos0 ) throw Error( "cannotOpen" , "'" + f + "' changed while it was being written (another writer?): nothing changed" );
+    detail::copy_chunks( o , app , f );                  // un solo buffer (FM113)
   }
   // 3: la cabecera en su sitio, la misma longitud
   std::fstream o( u8p( f ) , std::ios::binary | std::ios::in | std::ios::out );
@@ -434,8 +402,44 @@ static bool commit_( const std::string &f , const Container &C , std::vector<M> 
   o.write( head.data() , (std::streamsize)head.size() );
   o.flush();
   if( !o ) throw Error( "cannotOpen" , "cannot write the header of '" + f + "'" );
+  // 4: los bytes que ya nada referencia, a cero (DF123). Despues de la cabecera: si algo
+  // falla antes, el fichero sigue valido con lo de antes
+  std::vector<char> z;
+  for( const auto &r : zero ){
+    if( r.second <= 0 ) continue;
+    z.assign( (size_t)std::min<int64_t>( r.second , (int64_t)1 << 22 ) , 0 );
+    o.seekp( r.first );
+    for( int64_t left = r.second ; left > 0 ; ){ const int64_t k = std::min<int64_t>( left , (int64_t)z.size() );  o.write( z.data() , (std::streamsize)k );  left -= k; }
+  }
+  o.flush();
+  if( !o ) throw Error( "cannotOpen" , "cannot clear the removed bytes of '" + f + "'" );
   return false;
 }
+
+// UN ESCRITOR A LA VEZ (2026-11-30, la auditoria FM123: dos mi3d_append a la vez perdian
+// miembros y dejaban etiquetas que apuntaban a los datos del otro). Un fichero <f>.lock al
+// lado, abierto sin compartir y que se borra al cerrarse, durante toda la operacion:
+// append, remove, relabel, compact. Otro escritor espera (hasta 30 s) y si no, falla
+struct Lock {
+#ifdef _WIN32
+  HANDLE h = INVALID_HANDLE_VALUE;
+  explicit Lock( const std::string &f ){
+    const std::wstring p = detail::fs_path( f + ".lock" ).wstring();
+    for( int t = 0 ; t < 600 ; t++ ){
+      h = CreateFileW( p.c_str() , GENERIC_READ | GENERIC_WRITE , 0 , nullptr , OPEN_ALWAYS , FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE , nullptr );
+      if( h != INVALID_HANDLE_VALUE ) return;
+      const DWORD e = GetLastError();
+      if( e != ERROR_SHARING_VIOLATION && e != ERROR_ACCESS_DENIED ) break;
+      std::this_thread::sleep_for( std::chrono::milliseconds( 50 ) );
+    }
+    throw Error( "busy" , "'" + f + "' is being written by another process (its .lock): try again" );
+  }
+  ~Lock(){ if( h != INVALID_HANDLE_VALUE ) CloseHandle( h ); }
+#else
+  explicit Lock( const std::string & ){}
+#endif
+  Lock( const Lock & ) = delete;  Lock &operator=( const Lock & ) = delete;
+};
 
 static int64_t reserve_( int64_t r ){
   if( r == 0 ) return 8192;
@@ -454,7 +458,7 @@ void write( const std::string &f , const std::vector<std::string> &files , const
 // lo mismo, con los miembros en memoria: cada uno se lee (su cabecera, para el
 // resumen y sus dimensiones) y se copia byte a byte, como el de un fichero
 void write( const std::string &f , const std::vector<Stack> &stacks , int64_t reserve , const std::string &comment , bool lazykeep ,
-            const std::string &nhead ){
+            const std::string &nhead , const Registration *reg ){
   if( stacks.empty() ) throw Error( "badInput" , "no stacks: give the .i3d to put in the container" );
   std::vector<M> L;
   for( size_t i = 0 ; i < stacks.size() ; i++ ){
@@ -473,12 +477,14 @@ void write( const std::string &f , const std::vector<Stack> &stacks , int64_t re
     m.note = note_lines_( s.note );
     L.push_back( m );
   }
-  write_full_( f , L , (int)stacks.size() , reserve_( reserve ) , comment_( comment , "mi3d_write" , L.size() ) , nhead );
+  Head hd( nhead );  if( reg ) hd.reg = *reg;
+  write_full_( f , L , (int)stacks.size() , reserve_( reserve ) , comment_( comment , "mi3d_write" , L.size() ) , hd );
 }
 
 void compact( const std::string &f , bool renumber , int64_t reserve , const std::string &comment ){
+  Lock lk( f );
   int N = 0;  std::unique_ptr<Container> C;
-  std::string nh;  std::vector<M> L = load_( f , N , C , nh );
+  Head nh;  std::vector<M> L = load_( f , N , C , nh );
   if( renumber ){ for( size_t i = 0 ; i < L.size() ; i++ ) L[i].n = (int)i + 1;  N = (int)L.size(); }
   C.reset();
   write_full_( f , L , N , reserve_( reserve ) , comment_( comment , "mi3d_compact" , L.size() ) , nh );
@@ -499,7 +505,7 @@ std::vector<edit::Change> anonymize_preview( const std::string &src , const edit
 
 std::vector<edit::Change> anonymize( const std::string &src , const std::string &dst , const edit::Profile &P , const std::string &comment ){
   int N = 0;  std::unique_ptr<Container> C;
-  std::string nh;  std::vector<M> L = load_( src , N , C , nh );
+  Head nh;  std::vector<M> L = load_( src , N , C , nh );
   if( L.empty() ) throw Error( "badInput" , "'" + src + "' has no members" );
   // un Lazy con rutas relativas se resuelve desde la carpeta del contenedor
   if( folder_( src ) != folder_( dst ) )
@@ -517,7 +523,11 @@ std::vector<edit::Change> anonymize( const std::string &src , const std::string 
     tmp.push_back( dst + ".member" + i2s( m.n ) + ".tmp" );
     edit::commit( S , p , tmp.back() );
     for( edit::Change c : p.changes ){ c.member = m.n;  R.push_back( c ); }
-    files.push_back( tmp.back() );  tg.push_back( m.tag );  ns.push_back( m.n );
+    // la etiqueta (el comentario de i3d(n) y de los separadores) suele ser la primera linea
+    // del miembro: si cita un valor que deja de estar a la vista, fuera (2026-11-30, FM101)
+    std::string tag = m.tag;
+    for( const std::string &x : p.unseen ) if( tag.find( x ) != std::string::npos ){ tag.clear();  break; }
+    files.push_back( tmp.back() );  tg.push_back( tag );  ns.push_back( m.n );
   }
   std::vector<M> A = new_( dst , files , ns , &tg , true );
   for( size_t i = 0 ; i < A.size() ; i++ ) if( P.notes ) A[i].note = L[i].note;
@@ -527,17 +537,156 @@ std::vector<edit::Change> anonymize( const std::string &src , const std::string 
   return R;
 }
 
+// ====================================================================== el editor
+static const M &find_( const std::vector<M> &L , int n , const std::string &f ){
+  for( const M &m : L ) if( m.n == n ) return m;
+  throw Error( "badInput" , "member " + i2s( n ) + " is not in '" + f + "' (not a hole, and in 1..N)" );
+}
+static void lazy_dst_( const M &m , const std::string &src , const std::string &dst ){
+  if( m.lazyrel && folder_( src ) != folder_( dst ) )
+    throw Error( "lazyFolder" , "member " + i2s( m.n ) + " of '" + src + "' is Lazy with RELATIVE paths: from the folder of '" + dst +
+                 "' they would not resolve (SPEC 14.2). Write it next to the original." );
+}
+
+std::vector<edit::Change> edit_preview( const std::string &src , int n , const edit::Script &S ){
+  Container C( src );
+  if( n < 1 || n > C.count() || !C.present( n ) ) throw Error( "badInput" , "member " + i2s( n ) + " is not in '" + src + "'" );
+  int64_t base = 0 , size = 0;
+  C.window( n , base , size );
+  File F( src , {} , base , size );
+  std::vector<edit::Change> R = edit::apply_preview( F , S );
+  for( auto &c : R ) c.member = n;
+  return R;
+}
+
+std::vector<edit::Change> edit( const std::string &src , const std::string &dst , int n , const edit::Script &S , const std::string &comment ){
+  int N = 0;  std::unique_ptr<Container> C;
+  Head nh;  std::vector<M> L = load_( src , N , C , nh );
+  const M &m0 = find_( L , n , src );
+  lazy_dst_( m0 , src , dst );
+  std::vector<std::string> tmp;
+  struct Rm { std::vector<std::string> *t; ~Rm(){ for( auto &p : *t ){ std::error_code ec;  std::filesystem::remove( u8p( p ) , ec ); } } } rm{ &tmp };
+  tmp.push_back( dst + ".member" + i2s( n ) + ".tmp" );
+  edit::Plan p;
+  {
+    File F( src , {} , m0.src.off , m0.src.len );
+    p = edit::plan( F , S.moves , &S.sets );
+    edit::commit( F , p , tmp.back() , &S.sets );
+  }
+  // el miembro nuevo, desde su temporal; los demas, sus rangos de src
+  std::error_code ec;
+  detail::Chunk c;  c.file = tmp.back();  c.off = 0;  c.len = (int64_t)std::filesystem::file_size( u8p( tmp.back() ) , ec );
+  for( M &m : L ) if( m.n == n ){
+    M e = member_( File( tmp.back() ) , m.tag , c );
+    e.n = n;  e.note = m.note;
+    m = e;
+  }
+  C.reset();
+  write_full_( dst , L , N , 8192 , comment_( comment , "mi3d_edit" , L.size() ) , nh );
+  Container check( dst );
+  for( auto &x : p.changes ) x.member = n;
+  return p.changes;
+}
+
+void reorder( const std::string &src , const std::string &dst , const std::vector<int> &order , const std::string &comment ){
+  int N = 0;  std::unique_ptr<Container> C;
+  Head nh;  std::vector<M> L = load_( src , N , C , nh );
+  if( order.size() != L.size() )
+    throw Error( "badInput" , "the order has " + i2s( (int64_t)order.size() ) + " members and '" + src + "' has " + i2s( (int64_t)L.size() ) + ": give each present member once" );
+  std::vector<M> R;
+  std::set<int> seen;
+  for( int n : order ){
+    if( !seen.insert( n ).second ) throw Error( "badInput" , "member " + i2s( n ) + " is twice in the order" );
+    const M &m = find_( L , n , src );
+    lazy_dst_( m , src , dst );
+    R.push_back( m );
+  }
+  for( size_t i = 0 ; i < R.size() ; i++ ) R[i].n = (int)i + 1;
+  C.reset();
+  write_full_( dst , R , (int)R.size() , 8192 , comment_( comment , "mi3d_reorder" , R.size() ) , nh );
+  Container check( dst );
+}
+
+void extract( const std::string &src , int n , const std::string &dst ){
+  int N = 0;  std::unique_ptr<Container> C;
+  Head nh;  std::vector<M> L = load_( src , N , C , nh );
+  const M &m = find_( L , n , src );
+  lazy_dst_( m , src , dst );
+  std::error_code ec;
+  if( std::filesystem::equivalent( u8p( src ) , u8p( dst ) , ec ) ) throw Error( "badInput" , "extract: dst is the container itself" );
+  detail::write_atomic( dst , { m.src } );
+  File check( dst );                                     // un .i3d que se lee, del mismo tamano
+  if( check.window_size() != m.src.len ) throw Error( "internal" , "extract: '" + dst + "' does not have the bytes of member " + i2s( n ) );
+}
+
+void relabel( const std::string &f , int n , const std::string *tag , const std::string *note , const std::string &comment ){
+  Lock lk( f );
+  int N = 0;  std::unique_ptr<Container> C;
+  Head nh;  std::vector<M> L = load_( f , N , C , nh );
+  find_( L , n , f );
+  for( M &m : L ) if( m.n == n ){
+    if( tag ){ m.tag = *tag;  for( char &c : m.tag ) if( (unsigned char)c < 32 || c == 127 ) c = ' '; }
+    if( note ) m.note = note_lines_( *note );
+  }
+  commit_( f , *C , L , N , 8192 , comment_( comment , "mi3d_relabel" , L.size() ) , true , nh );
+}
+
+int reseal( const std::string &f ){
+  Lock lk( f );
+  std::string h;  int64_t R = 0;  int st = 0;
+  { Container C( f );  h = C.header();  R = C.binary_start();  st = C.header_crc(); }
+  if( st == 1 ) return 1;
+  // la cabecera tal cual en el fichero: tiene que ser la del lector (sin CR) y '---' LF
+  std::vector<char> raw( (size_t)R );
+  {
+    std::ifstream s( u8p( f ) , std::ios::binary );
+    s.read( raw.data() , (std::streamsize)R );
+    if( s.gcount() != R ) throw Error( "truncated" , "cannot read the header of '" + f + "'" );
+  }
+  if( std::string( raw.data() , raw.size() ) != h + "---\n" )
+    throw Error( "badHeader" , "the header of '" + f + "' has CR LF line ends (or bytes after '---'): rewrite it with 'i3dtool compact', which writes a new headercrc" );
+  // sin la headercrc vieja; la ultima linea que es '#' y blancos (la reserva) absorbe la diferencia
+  std::vector<std::string> L;
+  for( size_t a = 0 ; a < h.size() ; ){
+    size_t b = h.find( '\n' , a );  if( b == std::string::npos ) b = h.size();
+    L.push_back( h.substr( a , b - a ) );  a = b + 1;
+  }
+  L.erase( std::remove_if( L.begin() + 1 , L.end() , []( const std::string &l ){
+    std::string n;  for( char c : l ) if( c != ' ' && c != '\t' ) n += c;
+    return !l.empty() && l[0] != ' ' && l[0] != '\t' && n.compare( 0 , 10 , "headercrc=" ) == 0; } ) , L.end() );
+  size_t res = L.size();
+  for( size_t i = L.size() ; i-- > 1 ; )                   // la mas larga ('#' y blancos): la reserva
+    if( !L[i].empty() && L[i][0] == '#' && L[i].find_first_not_of( ' ' , 1 ) == std::string::npos && ( res == L.size() || L[i].size() > L[res].size() ) ) res = i;
+  auto join = [&](){ std::string t;  for( const auto &l : L ) t += l + "\n";  return t; };
+  const int64_t need = R - 4;
+  const int64_t diff = (int64_t)detail::seal_header( join() ).size() - need;
+  if( res == L.size() || (int64_t)L[res].size() - 1 < diff )
+    throw Error( "badHeader" , "the header of '" + f + "' has no room for its headercrc (no reserve line '#   ...'): rewrite it with 'i3dtool compact'" );
+  if( diff > 0 ) L[res].resize( L[res].size() - (size_t)diff );
+  else L[res] += std::string( (size_t)( -diff ) , ' ' );
+  const std::string head = detail::seal_header( join() ) + "---\n";
+  if( (int64_t)head.size() != R ) throw Error( "internal" , "mi3d reseal: the new header is not of the same length" );
+  std::fstream o( u8p( f ) , std::ios::binary | std::ios::in | std::ios::out );
+  if( !o ) throw Error( "cannotOpen" , "cannot write '" + f + "'" );
+  o.seekp( 0 );
+  o.write( head.data() , (std::streamsize)head.size() );
+  o.flush();
+  if( !o ) throw Error( "cannotOpen" , "cannot write the header of '" + f + "'" );
+  return 0;
+}
+
 int append( const std::string &f , const std::vector<std::string> &files , const std::vector<std::string> *tg , int64_t reserve ,
             const std::string &comment , bool lazykeep ){
   if( files.empty() || std::any_of( files.begin() , files.end() , []( const std::string &s ){ return s.empty(); } ) )
     throw Error( "badInput" , "the files to append: one or more .i3d paths (no holes: they go at the end)" );
   std::error_code ec;
+  Lock lk( f );
   if( !std::filesystem::exists( u8p( f ) , ec ) ){
     write( f , files , tg , reserve , comment , lazykeep );
     return 1;
   }
   int N = 0;  std::unique_ptr<Container> C;
-  std::string nh;  std::vector<M> L = load_( f , N , C , nh );
+  Head nh;  std::vector<M> L = load_( f , N , C , nh );
   std::vector<int> ns;  for( size_t i = 0 ; i < files.size() ; i++ ) ns.push_back( N + (int)i + 1 );
   std::vector<M> A = new_( f , files , ns , tg , lazykeep );
   L.insert( L.end() , A.begin() , A.end() );
@@ -546,14 +695,17 @@ int append( const std::string &f , const std::vector<std::string> &files , const
 }
 
 void remove( const std::string &f , const std::vector<int> &ns , const std::string &comment ){
+  Lock lk( f );
   int N = 0;  std::unique_ptr<Container> C;
-  std::string nh;  std::vector<M> L = load_( f , N , C , nh );
+  Head nh;  std::vector<M> L = load_( f , N , C , nh );
   if( ns.empty() ) throw Error( "badInput" , "no members to remove" );
   for( int n : ns )
     if( std::none_of( L.begin() , L.end() , [n]( const M &m ){ return m.n == n; } ) )
       throw Error( "badInput" , "member " + i2s( n ) + " is not in '" + f + "' (1.." + i2s( N ) + ", not the holes)" );
+  std::vector<std::pair<int64_t,int64_t>> zero;            // sus bytes, a cero despues (DF123)
+  for( const M &m : L ) if( std::count( ns.begin() , ns.end() , m.n ) > 0 ) zero.push_back( { m.src.off , m.src.len } );
   L.erase( std::remove_if( L.begin() , L.end() , [&]( const M &m ){ return std::count( ns.begin() , ns.end() , m.n ) > 0; } ) , L.end() );
-  commit_( f , *C , L , N , 8192 , comment_( comment , "mi3d_remove" , L.size() ) , true , nh );
+  commit_( f , *C , L , N , 8192 , comment_( comment , "mi3d_remove" , L.size() ) , true , nh , zero );
 }
 
 } // namespace mi3d

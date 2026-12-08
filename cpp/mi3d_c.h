@@ -60,6 +60,19 @@ MI3D_API const char *mi3d_entry_value( mi3d_file *m , int e );
 MI3D_API const char *mi3d_header( mi3d_file *m );              /* TAL CUAL, sin desplegar la parte <hidden> */
 MI3D_API const char *mi3d_hidden_text( mi3d_file *m );         /* su parte <hidden> tal cual ("" si no la hay) */
 MI3D_API int64_t     mi3d_binary_start( mi3d_file *m );
+/* (2026-11-30, la auditoria FM115) la headercrc de la cabecera del contenedor (SPEC 2, 14):
+ * 1 cuadra, 0 no la lleva, -1 NO cuadra (se lee igual: un aviso, con su texto en
+ * mi3d_header_crc_message); -2 m NULL. mi3d_reseal: la rehace en su sitio (i3dtool reseal) */
+MI3D_API int         mi3d_header_crc( mi3d_file *m );
+MI3D_API const char *mi3d_header_crc_message( mi3d_file *m );
+/* (2026-12-01, la auditoria DF104) el corregistro de la cabecera del CONTENEDOR (SPEC 14.1,
+ * 3.3), como i3d_registration_*: has 1 target, 2 transformation, 3 las dos, 0 ninguna (-2 m
+ * NULL); el texto ("" sin el); la 4x4 por filas (la identidad sin ella). El de un miembro: el
+ * de su .i3d (i3d_registration_*) */
+MI3D_API int         mi3d_registration_has( mi3d_file *m );
+MI3D_API const char *mi3d_registration_target( mi3d_file *m );
+MI3D_API int         mi3d_registration_transformation( mi3d_file *m , double out16[16] );
+MI3D_API int         mi3d_reseal( const char *path );
 
 
 /* ---- el ESCRITOR, como el de i3d_c.h, SIN PASAR POR DISCO ---------------------
@@ -103,10 +116,24 @@ MI3D_API int mi3d_set_Ygrid( mi3d_writer *m , const double *values , int64_t n )
 MI3D_API int mi3d_set_Zgrid( mi3d_writer *m , const double *values , int64_t n );
 MI3D_API int mi3d_set_Tgrid( mi3d_writer *m , const double *values , int64_t n );
 MI3D_API int mi3d_set_transform( mi3d_writer *m , const double rows16[16] );
+/* el corregistro (DF104): del miembro en curso (i3d_set_registration_*), o del CONTENEDOR
+ * (su cabecera: mundo_target = Reg_mi3d * Reg_i3d * transform * [x;y;z;1]) */
+MI3D_API int mi3d_set_registration_target( mi3d_writer *m , const char *target );
+MI3D_API int mi3d_set_registration_transformation( mi3d_writer *m , const double rows16[16] );
+MI3D_API int mi3d_set_container_registration_target( mi3d_writer *m , const char *target );
+MI3D_API int mi3d_set_container_registration_transformation( mi3d_writer *m , const double rows16[16] );
 MI3D_API int mi3d_add_info_text( mi3d_writer *m , const char *key , const char *value , int visible , const char *comment );
 MI3D_API int mi3d_add_info_numbers( mi3d_writer *m , const char *key , const double *values , int64_t n , int visible , const char *comment );
+MI3D_API int mi3d_add_info_json( mi3d_writer *m , const char *key , const char *json , int visible , const char *comment );   /* i3d_add_info_json */
 MI3D_API int mi3d_add_info_rows_text( mi3d_writer *m , const char *key , int64_t n , const char **values , const char **comments , int visible );
+/* textos con $VARIABLES$, sin doblar el '$' (2026-12-01, la auditoria DF120): i3d_add_info_template, i3d_add_info_rows_template.
+ * mi3d_add_info_text / _rows_text doblan ellas el '$' */
+MI3D_API int mi3d_add_info_template( mi3d_writer *m , const char *key , const char *value , int visible , const char *comment );
+MI3D_API int mi3d_add_info_rows_template( mi3d_writer *m , const char *key , int64_t n , const char **values , const char **comments , int visible );
 MI3D_API int mi3d_add_info_rows_numbers( mi3d_writer *m , const char *key , int64_t n , const double *values , const char **comments , int visible );
+/* enteros sin '.0' (2026-11-30, la auditoria MI122): i3d_add_info_integers, i3d_add_info_rows_integers */
+MI3D_API int mi3d_add_info_integers( mi3d_writer *m , const char *key , const double *values , int64_t n , int visible , const char *comment );
+MI3D_API int mi3d_add_info_rows_integers( mi3d_writer *m , const char *key , int64_t n , const double *values , const char **comments , int visible );
 MI3D_API int mi3d_add_comment( mi3d_writer *m , const char *text );
 MI3D_API int mi3d_set_thumbnail( mi3d_writer *m , const void *data , const char *type , int ndims , const int64_t *dims );
 MI3D_API int mi3d_set_plane_ref( mi3d_writer *m , int64_t k , int64_t t , const char *path );
@@ -129,6 +156,23 @@ MI3D_API int mi3d_compact( const char *path , int renumber , int64_t reserve , c
 MI3D_API int         mi3d_anonymize( const char *src , const char *dst , const char *profile , const char *comment );
 MI3D_API int         mi3d_anonymize_preview( const char *src , const char *profile );
 MI3D_API const char *mi3d_anonymize_report( void );
+
+/* ---- lo que necesita un editor (MI3D Editor) ------------------------------------
+ * mi3d_edit: el miembro n con su cabecera editada por un GUION (como i3d_edit: set,
+ *   visible, hidden, remove), de src a dst (puede ser src); los demas miembros,
+ *   numeros, etiquetas y notas como estaban; el resumen rehecho. _preview: sin
+ *   escribir. mi3d_edit_report(): como i3d_edit_report, con n en la 1a columna
+ * mi3d_reorder: los miembros en el orden order[0..n-1] (cada miembro presente UNA
+ *   vez), numerados 1..n como las paginas de un PDF; los huecos desaparecen
+ * mi3d_extract: el miembro n a un .i3d, byte a byte
+ * mi3d_relabel: la etiqueta y la nota del miembro n (NULL: la que tenia; nota: lineas
+ *   separadas por LF, "" la quita), en el sitio */
+MI3D_API int         mi3d_edit( const char *src , const char *dst , int n , const char *script , const char *comment );
+MI3D_API int         mi3d_edit_preview( const char *src , int n , const char *script );
+MI3D_API const char *mi3d_edit_report( void );
+MI3D_API int         mi3d_reorder( const char *src , const char *dst , int n , const int *order , const char *comment );
+MI3D_API int         mi3d_extract( const char *src , int n , const char *dst );
+MI3D_API int         mi3d_relabel( const char *path , int n , const char *tag , const char *note , const char *comment );
 
 #ifdef __cplusplus
 }

@@ -28,8 +28,11 @@ struct Stack { std::shared_ptr<const std::vector<uint8_t>> bytes;  std::string t
 // uno nuevo desde miembros en memoria, todo o nada: el mismo .mi3d que write()
 // con esos mismos bytes en ficheros y las mismas etiquetas, sin pasar por disco
 // nhead: el titulo del bloque de notas ("": "notes")
+// reg: el corregistro del CONTENEDOR (SPEC 14.1, 3.3; 2026-12-01, la auditoria DF104), nullptr ninguno.
+// Todo lo que reescribe la cabecera (append, remove, compact, anonymize, edit, reorder, relabel)
+// conserva el que tenga
 void write( const std::string &f , const std::vector<Stack> &stacks , int64_t reserve , const std::string &comment , bool lazykeep ,
-            const std::string &nhead = "" );
+            const std::string &nhead = "" , const Registration *reg = nullptr );
 // al final, sin reescribir el fichero si la cabecera cabe en su reserva; si f no
 // existe, lo crea. Devuelve el numero del primero que anade
 int  append( const std::string &f , const std::vector<std::string> &files , const std::vector<std::string> *tags ,
@@ -45,6 +48,27 @@ void compact( const std::string &f , bool renumber , int64_t reserve , const std
 // se comprueba como un .i3d. Lo que cambia, con el numero de su miembro
 std::vector<edit::Change> anonymize( const std::string &src , const std::string &dst , const edit::Profile &P , const std::string &comment );
 std::vector<edit::Change> anonymize_preview( const std::string &src , const edit::Profile &P );
+// --- lo que necesita un editor (MI3D Editor), todo o nada ---
+// el miembro n con su cabecera editada por el guion (i3d_edit.hpp: set, visible,
+// hidden, remove), de src a dst (puede ser src); los demas miembros, sus numeros,
+// etiquetas y notas, como estaban; el resumen rehecho. Lo que cambia, con n
+std::vector<edit::Change> edit( const std::string &src , const std::string &dst , int n , const edit::Script &S , const std::string &comment );
+std::vector<edit::Change> edit_preview( const std::string &src , int n , const edit::Script &S );
+// los miembros en el orden de order (cada miembro presente UNA vez), numerados
+// 1..K: como las paginas de un PDF. Los huecos desaparecen. Etiquetas y notas
+// viajan con su miembro
+void reorder( const std::string &src , const std::string &dst , const std::vector<int> &order , const std::string &comment );
+// el miembro n a un .i3d, byte a byte (lo que hay entre sus @a:b), comprobado
+void extract( const std::string &src , int n , const std::string &dst );
+// la etiqueta y la nota del miembro n (nullptr: la que tenia), en el sitio
+// (solo la cabecera, si cabe en su reserva)
+void relabel( const std::string &f , int n , const std::string *tag , const std::string *note , const std::string &comment );
+// la headercrc de la cabecera del contenedor rehecha EN SU SITIO, con la misma longitud (la
+// reserva la absorbe), tal como esta escrita: para despues de editarla a mano (2026-11-30, la
+// auditoria FM115; i3dtool reseal). Devuelve 1 si ya cuadraba (no se escribe nada), 0 si se
+// rehizo. Los miembros no se tocan
+int reseal( const std::string &f );
+
 // las etiquetas: los comentarios de las lineas i3d(n), sin el [ dims ] del final
 std::map<int,std::string> tags( const Container &C );
 // las notas (SPEC 14.7): las lineas de cada miembro, y en head el titulo del bloque

@@ -14,7 +14,8 @@ function check_roundtrip( outdir )
 %   - cada fichero que escribe la DLL ES canonico (SPEC 9) (canon_);
 %   - es determinista: escrito dos veces, los mismos bytes;
 %   - i3d_rewrite pasa de texto a oculto (I3Db) y vuelta, byte a byte;
-%   - los info.*: un $ literal ($$), comillas y \, una ruta con $DICOMDIR$ (que
+%   - los info.*: un $ literal (i3d_add_info_text lo dobla, $$; 2026-12-01, DF120), comillas
+%     y \, una ruta con $DICOMDIR$ (i3d_add_info_rows_template; que
 %     read_I3D devuelve resuelta), numeros, filas; uno ilegible ($ suelto) es un
 %     aviso y el resto del fichero se lee;
 %   - ficheros editados a mano (no canonicos): cabecera editada, offsets
@@ -86,7 +87,7 @@ function check_roundtrip( outdir )
     fc = fullfile( dn , [ names{i} '_canon.i3d' ] );
     S = hdr_( fc );  hc = S.header;
     nvis = numel( regexp( hc , '\ndata\(' , 'start' ) );  nall = nnz( strcmp( S.entries(:,1) , 'data' ) );
-    if isempty( strfind( hc , 'header = <hidden @0:' ) ) || nvis ~= nall || isempty( regexp( hc , '(?m)^thumbnail = <png' , 'once' ) ) || ...
+    if isempty( strfind( hc , 'header = <folded @0:' ) ) || nvis ~= nall || isempty( regexp( hc , '(?m)^thumbnail = <png' , 'once' ) ) || ...
        isempty( strfind( hc , 'info.StudyDate' ) ) || ~isempty( strfind( hc , 'PatientName' ) ) || ~isempty( strfind( hc , '$DICOMDIR$ =' ) ) || ...
        ~any( strcmp( S.entries(:,1) , 'info.PatientName' ) )
       error('check_roundtrip:visible','%s: by default the data, the thumbnail and the visible info.* are in the clear, info.PatientName and $DICOMDIR$ hidden:\n%s', names{i} , hc );
@@ -94,7 +95,7 @@ function check_roundtrip( outdir )
     % todos los info.* ocultos: ni la cabecera en claro ni la de la I3Db los muestran
     for g = { 'hidekeys' , 'hidekeysb' }
       Sk = hdr_( fullfile( dn , [ names{i} '_' g{1} '.i3d' ] ) );
-      if isempty( strfind( Sk.header , 'header = <hidden @' ) ) || ~isempty( strfind( Sk.header , [ newline 'info.' ] ) ) || ~any( strcmp( Sk.entries(:,1) , 'info.StudyDate' ) )
+      if isempty( strfind( Sk.header , 'header = <folded @' ) ) || ~isempty( strfind( Sk.header , [ newline 'info.' ] ) ) || ~any( strcmp( Sk.entries(:,1) , 'info.StudyDate' ) )
         error('check_roundtrip:hideKeys','%s_%s: the <hidden> part is missing, an info.* is visible, or the reader does not return them.', names{i} , g{1} );
       end
     end
@@ -153,9 +154,9 @@ function check_roundtrip( outdir )
   write_bytes_( fullfile( dn , 'int16_rot_lone.i3d' ) , [ uint8( hl ) , b( k+1:end ) ] );
 
   % LAS OTRAS FORMAS DEL OFFSET (no canonicas): @a+n, el ultimo @a+Inf, y @a:EOF
-  hp = regexprep( h , '@(\d+):(\d+)(?=( crc [0-9a-f]{8})?>)' , '@$1+${num2str(str2double($2)-str2double($1)+1)}' );
-  hp = regexprep( hp , '@(\d+)\+(\d+)(?=( crc [0-9a-f]{8})?>[^@]*$)' , '@$1+Inf' );
-  he = regexprep( h , '@(\d+):(\d+)(?=( crc [0-9a-f]{8})?>[^@]*$)' , '@$1:EOF' );
+  hp = regexprep( h , '@(\d+):(\d+)(?=( shuffle)?( crc0 [0-9a-f]{8})?( crc [0-9a-f]{8})?>)' , '@$1+${num2str(str2double($2)-str2double($1)+1)}' );
+  hp = regexprep( hp , '@(\d+)\+(\d+)(?=( shuffle)?( crc0 [0-9a-f]{8})?( crc [0-9a-f]{8})?>[^@]*$)' , '@$1+Inf' );
+  he = regexprep( h , '@(\d+):(\d+)(?=( shuffle)?( crc0 [0-9a-f]{8})?( crc [0-9a-f]{8})?>[^@]*$)' , '@$1:EOF' );
   if isempty( strfind( hp , '+Inf' ) ) || isempty( strfind( he , ':EOF' ) )
     error('check_roundtrip:editNotApplied','the offset edits did not apply.');
   end
@@ -166,7 +167,7 @@ function check_roundtrip( outdir )
   % original sin sus bloques (ni el <hidden>: su $DICOMDIR$, a la vista)
   D0 = REF.int16_rot.D;
   hl = strsplit( h , newline );
-  hl = hl( ~strncmp( hl , 'data' , 4 ) & ~strncmp( hl , 'thumbnail' , 9 ) & ~strncmp( hl , 'header' , 6 ) & ~cellfun( 'isempty' , hl ) );
+  hl = hl( ~strncmp( hl , 'data' , 4 ) & ~strncmp( hl , 'thumbnail' , 9 ) & ~strncmp( hl , 'header' , 6 ) & ~cellfun( 'isempty' , hl ) );   % 'header': tambien headercrc (sin ella, FM115)
   hl{end+1} = '$DICOMDIR$ = "D:/x$y"';
   hl{end+1} = sprintf( 'data(:,:,:,:) = <raw int16 @0:%d>' , numel( D0 ) * 2 - 1 );
   fid = fopen( fullfile( dn , 'int16_rot_rawhand.i3d' ) , 'w' );
@@ -258,6 +259,14 @@ function [ good , what ] = check_file_( f , R , enc , bits )
       same = same && infos_ok_( S.INFO , size( Dref , 3 ) * size( Dref , 4 ) );
     end
     if strcmp( enc , 'lone' ), same = same && strcmp( wid , 'read_I3D:info' ) && ~isfield( S.INFO , 'lone' ); end
+    % la headercrc (2026-11-30, la auditoria FM115): la de la DLL cuadra; los editados a mano
+    % (edited, lone, plus, eof) NO cuadran y se leen igual (arriba), con su aviso; el raw
+    % escrito a mano no la lleva
+    hc = hcrc_( f );
+    if any( strcmp( enc , { 'edited' , 'lone' , 'plus' , 'eof' } ) ), same = same && hc == -1;
+    elseif strcmp( enc , 'rawhand' ),                                   same = same && hc == 0;
+    elseif ~any( strcmp( enc , { 'corrupt' , 'crcbad' } ) ),            same = same && hc == 1;
+    end
     if strcmp( enc , 'corrupt' ), good = ~same; else, good = same; end
     if strcmp( enc , 'crcbad' ), good = false; end            % TENIA que lanzar badCRC
     what = 'read';
@@ -302,11 +311,11 @@ function write_( f , c , TH , opts , vis )
     ck( calllib( 'i3d' , 'i3d_set_variable' , w , 'DICOMDIR' , 'D:/x$y' ) );              % el valor entra tal cual
     ck( calllib( 'i3d' , 'i3d_add_info_text' , w , 'StudyDate' , '20261024' , v , '' ) );
     ck( calllib( 'i3d' , 'i3d_add_info_text' , w , 'PatientName' , 'Test^Name' , p , '' ) );
-    ck( calllib( 'i3d' , 'i3d_add_info_text' , w , 'Price' , 'cuesta 5$$ "con comillas" \ y barra' , v , '' ) );   % $$: un $
+    ck( calllib( 'i3d' , 'i3d_add_info_text' , w , 'Price' , 'cuesta 5$ "con comillas" \ y barra' , v , '' ) );   % el $ lo dobla la DLL (DF120)
     ck( calllib( 'i3d' , 'i3d_add_info_text' , w , 'Note' , 'Muñoz^José' , v , 'UTF-8' ) );
     ck( calllib( 'i3d' , 'i3d_add_info_numbers' , w , 'PixelSpacing' , [ 0.703125 0.1 ] , 2 , v , '' ) );
     ck( calllib( 'i3d' , 'i3d_add_info_rows_numbers' , w , 'series.SeriesNumber' , 2 , [ 5 7 ] , { 'series 1' , 'series 2' } , v ) );
-    ck( calllib( 'i3d' , 'i3d_add_info_rows_text' , w , 'planes.Filename' , 2 , { '$DICOMDIR$/a.dcm' , '$DICOMDIR$/b$$.dcm' } , { '' , '' } , v ) );
+    ck( calllib( 'i3d' , 'i3d_add_info_rows_template' , w , 'planes.Filename' , 2 , { '$DICOMDIR$/a.dcm' , '$DICOMDIR$/b$$.dcm' } , { '' , '' } , v ) );   % plantilla (DF120)
   end
   ck( calllib( 'i3d' , 'i3d_write' , w , f ) );
 end
@@ -318,6 +327,11 @@ function canon_( f , nd )
   S = hdr_( f );
   bad = @( why ) error( 'check_roundtrip:notCanonical' , '%s is not canonical: %s' , f , why );
   E = S.entries;
+  % la firma con su version, I3D01 (2026-11-30, la auditoria DF102)
+  if ~startsWith( S.header , 'I3D01' ), bad( 'the first line is not I3D01' ); end
+  % la headercrc, la ultima linea de la cabecera, y que cuadre (2026-11-30, la auditoria FM115)
+  if isempty( regexp( S.header , '(?m)^headercrc = [0-9a-f]{8}\n$' , 'once' ) ), bad( 'the header does not end with its headercrc' ); end
+  if hcrc_( f ) ~= 1, bad( 'its headercrc does not match' ); end
   t = E( strcmp( E(:,1) , 'transform' ) , 3 );
   if numel( t ) ~= 1 || numel( strsplit( strtrim( t{1} ) ) ) ~= 12, bad( 'transform is not 12 numbers' ); end
   for e = 1:size( E , 1 )
@@ -334,10 +348,15 @@ function canon_( f , nd )
       if isempty( enc ) || ~any( strcmp( enc{1} , { 'jpegls' , 'zlib' , 'dicom' , 'missing' } ) ), bad( [ 'a data encoding outside the profile: ' , v ] ); end
       hascrc = ~isempty( regexp( v , ' crc [0-9a-f]{8}>$' , 'once' ) );
       if strcmp( enc{1} , 'missing' ) == hascrc, bad( [ 'a block with no crc, or a <missing> with one: ' , v ] ); end
+      % (2026-11-30) crc0 en todo bloque con bytes en el fichero (DF106), y shuffle en un zlib
+      % de un tipo de mas de un byte (DF111)
+      if any( strcmp( enc{1} , { 'jpegls' , 'zlib' } ) ) && isempty( regexp( v , ' crc0 [0-9a-f]{8} crc [0-9a-f]{8}>$' , 'once' ) ), bad( [ 'a block without its crc0: ' , v ] ); end
+      ty = regexp( v , '^<\w+\s+(\w+)' , 'tokens' , 'once' );
+      if strcmp( enc{1} , 'zlib' ) && ~isempty( ty ) && ~any( strcmp( ty{1} , { 'int8' , 'uint8' , 'logical' } ) ) == isempty( strfind( v , ' shuffle ' ) ), bad( [ 'a zlib block without shuffle (or with it on a 1-byte type): ' , v ] ); end
     elseif strcmp( k , 'header' )
-      if isempty( regexp( v , '^<hidden @0:\d+>$' , 'once' ) ), bad( [ 'a header that is not <hidden @0:b>: ' , v ] ); end
+      if isempty( regexp( v , '^<folded @0:\d+>$' , 'once' ) ), bad( [ 'a header that is not <folded @0:b>: ' , v ] ); end   % <folded>: DF107
     elseif strcmp( k , 'thumbnail' )
-      if isempty( regexp( v , '^<png uint8 \{[^}]*\} @\d+:\d+ crc [0-9a-f]{8}>$' , 'once' ) ), bad( [ 'a thumbnail that is not <png uint8 {..} @a:b crc ..>: ' , v ] ); end
+      if isempty( regexp( v , '^<png uint8 \{[^}]*\} @\d+:\d+ crc0 [0-9a-f]{8} crc [0-9a-f]{8}>$' , 'once' ) ), bad( [ 'a thumbnail that is not <png uint8 {..} @a:b crc0 .. crc ..>: ' , v ] ); end
     end
   end
   % detras del bloque <hidden>, un hueco de 0 a 31 bytes hasta el siguiente
@@ -350,6 +369,15 @@ function canon_( f , nd )
       if gap < 0 || gap >= 32, bad( sprintf( 'the gap after the <hidden> block is %d bytes, not 0..31' , gap ) ); end
     end
   end
+end
+
+
+function hc = hcrc_( f )
+%HCRC_  la headercrc de f segun la DLL: 1 cuadra, 0 no la lleva, -1 no cuadra (FM115)
+  h = calllib( 'i3d' , 'i3d_open' , f );
+  if isNull( h ), error( 'check_roundtrip:open' , '%s' , calllib( 'i3d' , 'i3d_last_error' , [] ) ); end
+  CL = onCleanup( @() calllib( 'i3d' , 'i3d_close' , h ) );
+  hc = double( calllib( 'i3d' , 'i3d_header_crc' , h ) );
 end
 
 

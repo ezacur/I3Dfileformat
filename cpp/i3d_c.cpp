@@ -50,6 +50,24 @@ static int anon_( const char *src , const char *dst , const char *profile ){
   catch( const i3d::Error &e ){ g_err = e.what(); g_err_id = e.id; return 1; }
   catch( const std::exception &e ){ g_err = e.what(); g_err_id = "internal"; return 2; }
 }
+// el informe de un guion (i3d_edit): de / a con 'new', y si el valor cambia
+static thread_local std::string g_ereport;
+static const char *where2_( char c ){ return c == 'V' ? "visible" : c == 'H' ? "hidden" : c == '+' ? "new" : "removed"; }
+static int edit_( const char *src , const char *dst , const char *script ){
+  g_ereport.clear();
+  if( !src || !script ){ g_err = "i3d_edit: NULL src or script";  g_err_id = "badInput";  return -1; }
+  try {
+    const i3d::edit::Script S = i3d::edit::Script::parse( script );
+    std::vector<i3d::edit::Change> C;
+    if( dst ) C = i3d::edit::apply( src , dst , S );
+    else { i3d::File F( src );  C = i3d::edit::apply_preview( F , S ); }
+    for( const auto &c : C ) g_ereport += std::to_string( c.member ) + "\t" + c.key + "\t" + where2_( c.from ) + "\t" + where2_( c.to ) + "\t" + ( c.value ? "value" : "" ) + "\n";
+    return 0;
+  }
+  catch( const i3d::Error &e ){ g_err = e.what(); g_err_id = e.id; return 1; }
+  catch( const std::exception &e ){ g_err = e.what(); g_err_id = "internal"; return 2; }
+}
+
 extern "C" {
 
 i3d_file *i3d_open( const char *path ){ return i3d_open_vars( path , 0 , nullptr , nullptr ); }
@@ -100,8 +118,12 @@ void i3d_close( i3d_file *f ){ delete f; }
 const char *i3d_last_error( const i3d_file *f ){ return f ? f->err.c_str() : g_err.c_str(); }
 const char *i3d_last_error_id( const i3d_file *f ){ return f ? f->err_id.c_str() : g_err_id.c_str(); }
 
+// un puntero de salida NULL es badInput, no un access violation que mata al proceso que
+// cargo la DLL (2026-11-30, la auditoria FM112; i3d_c.h lo promete)
+#define OUT( p , what ) do { if( !(p) ) throw i3d::Error( "badInput" , std::string( "NULL " ) + what ); } while( 0 )
+
 int i3d_grid( i3d_file *f , char axis , const double **values , size_t *n ){
-  GUARD( f , { auto &g = f->F->grid( axis ); *values = g.data(); *n = g.size(); } );
+  GUARD( f , { OUT( values , "values" );  OUT( n , "n" );  auto &g = f->F->grid( axis ); *values = g.data(); *n = g.size(); } );
 }
 
 static int64_t grid_length_( i3d_file *f , char axis ){
@@ -127,11 +149,23 @@ int i3d_Zgrid_copy( i3d_file *f , double *out , int64_t n ){ return grid_copy_( 
 int i3d_Tgrid_copy( i3d_file *f , double *out , int64_t n ){ return grid_copy_( f , 'T' , out , n ); }
 
 int i3d_transform( i3d_file *f , double out16[16] ){
-  GUARD( f , { auto &A = f->F->transform(); for( int k = 0 ; k < 16 ; k++ ) out16[k] = A[k]; } );
+  GUARD( f , { OUT( out16 , "out16" );  auto &A = f->F->transform(); for( int k = 0 ; k < 16 ; k++ ) out16[k] = A[k]; } );
+}
+
+// el corregistro (2026-12-01, la auditoria DF104)
+int i3d_registration_has( i3d_file *f ){
+  if( !f ) return -2;
+  const i3d::Registration &R = f->F->registration();
+  return ( R.has_target ? 1 : 0 ) | ( R.has_transformation ? 2 : 0 );
+}
+const char *i3d_registration_target( i3d_file *f ){ return f ? f->F->registration().target.c_str() : ""; }
+int i3d_registration_transformation( i3d_file *f , double out16[16] ){
+  GUARD( f , { OUT( out16 , "out16" );  auto &A = f->F->registration().A;  for( int k = 0 ; k < 16 ; k++ ) out16[k] = A[k]; } );
 }
 
 int i3d_data_shape( i3d_file *f , int *ndims , int64_t dims[16] ){
   GUARD( f , {
+    OUT( ndims , "ndims" );  OUT( dims , "dims" );
     auto &s = f->F->data_shape();
     if( s.size() > 16 ) throw i3d::Error( "badData" , "more than 16 dimensions" );
     *ndims = (int)s.size();  for( size_t d = 0 ; d < s.size() ; d++ ) dims[d] = s[d];
@@ -142,19 +176,20 @@ const char *i3d_data_type( i3d_file *f ){ return f ? i3d::type_name( f->F->data_
 size_t i3d_data_bytes( i3d_file *f ){ return f ? f->F->data_bytes() : 0; }
 
 int i3d_read_data( i3d_file *f , void *out , size_t nbytes ){
-  GUARD( f , { f->F->read_data( out , nbytes ); } );
+  GUARD( f , { OUT( out , "out" );  f->F->read_data( out , nbytes ); } );
 }
 
 size_t i3d_first_frame_bytes( i3d_file *f ){ return f ? f->F->first_frame_bytes() : 0; }
 
 int i3d_read_first_frame( i3d_file *f , void *out , size_t nbytes ){
-  GUARD( f , { f->F->read_first_frame( out , nbytes ); } );
+  GUARD( f , { OUT( out , "out" );  f->F->read_first_frame( out , nbytes ); } );
 }
 
 int i3d_missing_count( i3d_file *f ){ return f ? (int)f->F->missing().size() : -1; }
 
 int i3d_missing_box( i3d_file *f , int m , int *ndims , int64_t lo[16] , int64_t hi[16] ){
   GUARD( f , {
+    OUT( ndims , "ndims" );  OUT( lo , "lo" );  OUT( hi , "hi" );
     auto M = f->F->missing();
     if( m < 0 || m >= (int)M.size() ) throw i3d::Error( "badIndex" , "no such missing block" );
     auto &b = M[(size_t)m]->box;
@@ -165,6 +200,7 @@ int i3d_missing_box( i3d_file *f , int m , int *ndims , int64_t lo[16] , int64_t
 
 int i3d_thumbnail_shape( i3d_file *f , int *ndims , int64_t dims[16] ){
   GUARD( f , {
+    OUT( ndims , "ndims" );  OUT( dims , "dims" );
     *ndims = 0;
     if( !f->F->has_thumbnail() ) return 0;
     auto d = f->F->thumbnail_descriptor();
@@ -175,6 +211,7 @@ int i3d_thumbnail_shape( i3d_file *f , int *ndims , int64_t dims[16] ){
 
 int i3d_thumbnail_read( i3d_file *f , void *out , size_t nbytes ){
   GUARD( f , {
+    OUT( out , "out" );
     auto b = f->F->read_thumbnail();
     if( b.size() != nbytes ) throw i3d::Error( "badBuffer" , "the thumbnail has " + std::to_string( b.size() ) + " bytes, the buffer " + std::to_string( nbytes ) );
     std::memcpy( out , b.data() , nbytes );
@@ -222,6 +259,7 @@ int i3d_entry_count( i3d_file *f ){ return f ? (int)f->F->entries().size() : -1;
 
 int i3d_entry( i3d_file *f , int e , const char **key , const char **subs , const char **value ){
   GUARD( f , {
+    OUT( key , "key" );  OUT( subs , "subs" );  OUT( value , "value" );
     auto &E = f->F->entries();
     if( e < 0 || e >= (int)E.size() ) throw i3d::Error( "badIndex" , "no such entry" );
     *key = E[(size_t)e].key.c_str();  *subs = E[(size_t)e].subs.c_str();  *value = E[(size_t)e].value.c_str();
@@ -241,6 +279,9 @@ const char *i3d_header( i3d_file *f ){ return f ? f->F->header().c_str() : ""; }
 int64_t i3d_binary_start( i3d_file *f ){ return f ? f->F->binary_start() : -1; }
 int i3d_is_hidden( i3d_file *f ){ return f ? ( f->F->hidden() ? 1 : 0 ) : -1; }
 const char *i3d_hidden_text( i3d_file *f ){ return f ? f->F->hidden_text().c_str() : ""; }
+int i3d_allow_any_path( i3d_file *f , int allow ){ GUARD( f , { f->F->allow_any_path( allow != 0 ); } ); }
+int i3d_header_crc( i3d_file *f ){ return f ? f->F->header_crc() : -2; }                       // FM115
+const char *i3d_header_crc_message( i3d_file *f ){ return f ? f->F->header_crc_message().c_str() : ""; }
 
 // ---- el escritor
 i3d_writer *i3d_new( void ){ try { return new i3d_writer; } catch( ... ){ return nullptr; } }
@@ -254,6 +295,18 @@ int i3d_anonymize( const char *src , const char *dst , const char *profile ){
 }
 int i3d_anonymize_preview( const char *src , const char *profile ){ return anon_( src , nullptr , profile ); }
 const char *i3d_anonymize_report( void ){ return g_report.c_str(); }
+
+int i3d_edit( const char *src , const char *dst , const char *script ){
+  if( !dst ){ g_err = "i3d_edit: NULL dst";  g_err_id = "badInput";  return -1; }
+  return edit_( src , dst , script );
+}
+int i3d_edit_preview( const char *src , const char *script ){ return edit_( src , nullptr , script ); }
+const char *i3d_edit_report( void ){ return g_ereport.c_str(); }
+const char *i3d_quote( const char *text ){
+  static thread_local std::string s;
+  s = i3d::detail::quote_info( text ? text : "" );          // con cada '$' como '$$' (FM119)
+  return s.c_str();
+}
 
 } // extern "C"
 
@@ -290,11 +343,24 @@ int i3d_set_Ygrid( i3d_writer *w , const double *values , int64_t n ){ return se
 int i3d_set_Zgrid( i3d_writer *w , const double *values , int64_t n ){ return set_grid_( w , 'Z' , values , n ); }
 int i3d_set_Tgrid( i3d_writer *w , const double *values , int64_t n ){ return set_grid_( w , 'T' , values , n ); }
 int i3d_set_transform( i3d_writer *w , const double rows16[16] ){ GUARD( w , { w->W.set_transform( rows16 ); } ); }
+int i3d_set_registration_target( i3d_writer *w , const char *target ){   // DF104
+  GUARD( w , { if( !target ) throw i3d::Error( "badInput" , "NULL target" );  w->W.set_registration_target( target ); } );
+}
+int i3d_set_registration_transformation( i3d_writer *w , const double rows16[16] ){ GUARD( w , { w->W.set_registration_transformation( rows16 ); } ); }   // DF104
 int i3d_add_info_text( i3d_writer *w , const char *key , const char *value , int visible , const char *comment ){
   GUARD( w , { if( !value ) throw i3d::Error( "badInput" , "NULL value" );  w->W.add_info_text( s_( key ) , value , visible , s_( comment ) ); } );
 }
+int i3d_add_info_template( i3d_writer *w , const char *key , const char *value , int visible , const char *comment ){   // DF120
+  GUARD( w , { if( !value ) throw i3d::Error( "badInput" , "NULL value" );  w->W.add_info_template( s_( key ) , value , visible , s_( comment ) ); } );
+}
+int i3d_add_info_json( i3d_writer *w , const char *key , const char *json , int visible , const char *comment ){
+  GUARD( w , { if( !json ) throw i3d::Error( "badInput" , "NULL json" );  w->W.add_info_json( s_( key ) , json , visible , s_( comment ) ); } );
+}
 int i3d_add_info_numbers( i3d_writer *w , const char *key , const double *values , int64_t n , int visible , const char *comment ){
   GUARD( w , { if( n < 0 ) throw i3d::Error( "badInput" , "n < 0" );  w->W.add_info_numbers( s_( key ) , values , (size_t)n , visible , s_( comment ) ); } );
+}
+int i3d_add_info_integers( i3d_writer *w , const char *key , const double *values , int64_t n , int visible , const char *comment ){   // MI122
+  GUARD( w , { if( n < 0 ) throw i3d::Error( "badInput" , "n < 0" );  w->W.add_info_numbers( s_( key ) , values , (size_t)n , visible , s_( comment ) , true ); } );
 }
 int i3d_add_info_rows_text( i3d_writer *w , const char *key , int64_t n , const char **values , const char **comments , int visible ){
   GUARD( w , {
@@ -303,11 +369,25 @@ int i3d_add_info_rows_text( i3d_writer *w , const char *key , int64_t n , const 
     else w->W.add_info_rows_text( s_( key ) , v , nullptr , visible );
   } );
 }
+int i3d_add_info_rows_template( i3d_writer *w , const char *key , int64_t n , const char **values , const char **comments , int visible ){   // DF120
+  GUARD( w , {
+    auto v = strs_( n , values , "values" );
+    if( comments ){ auto c = strs_( n , comments , "comments" );  w->W.add_info_rows_template( s_( key ) , v , &c , visible ); }
+    else w->W.add_info_rows_template( s_( key ) , v , nullptr , visible );
+  } );
+}
 int i3d_add_info_rows_numbers( i3d_writer *w , const char *key , int64_t n , const double *values , const char **comments , int visible ){
   GUARD( w , {
     if( n < 0 ) throw i3d::Error( "badInput" , "n < 0" );
     if( comments ){ auto c = strs_( n , comments , "comments" );  w->W.add_info_rows_numbers( s_( key ) , values , (size_t)n , &c , visible ); }
     else w->W.add_info_rows_numbers( s_( key ) , values , (size_t)n , nullptr , visible );
+  } );
+}
+int i3d_add_info_rows_integers( i3d_writer *w , const char *key , int64_t n , const double *values , const char **comments , int visible ){   // MI122
+  GUARD( w , {
+    if( n < 0 ) throw i3d::Error( "badInput" , "n < 0" );
+    if( comments ){ auto c = strs_( n , comments , "comments" );  w->W.add_info_rows_numbers( s_( key ) , values , (size_t)n , &c , visible , true ); }
+    else w->W.add_info_rows_numbers( s_( key ) , values , (size_t)n , nullptr , visible , true );
   } );
 }
 int i3d_add_comment( i3d_writer *w , const char *text ){ GUARD( w , { w->W.add_comment( s_( text ) ); } ); }

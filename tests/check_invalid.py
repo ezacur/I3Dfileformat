@@ -12,8 +12,8 @@
 import sys, os, struct, zlib, tempfile, shutil
 import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import i3d_ctypes
-from read_i3d import read_i3d, _unhide, SEED_HIDDEN, SEED_I3DB, MULT_HIDDEN, MULT_I3DB
+import i3d_ctypes, warnings
+from read_i3d import read_i3d, _unhide, SEED_HIDDEN, SEED_I3DB, MULT_HIDDEN, MULT_I3DB, header_crc_hex
 
 P = np.arange(12, dtype='<u2').reshape(4, 3, order='F')        # ni = 4, nj = 3
 RAW = P.tobytes(order='F')                                       # 24 bytes
@@ -31,6 +31,11 @@ def hidden(lines, binary, trim=0, extra=b'', old=False):
     z = z[:len(z) - trim] + extra
     h = _unhide(z, SEED_I3DB, 2654435761) if old else _unhide(z[::-1])
     return b'I3Db' + struct.pack('<Q', len(z)) + h + binary
+
+def hidden01(lines, binary):
+    # SPEC 1.1 desde 2026-11-30 (la auditoria DF102): "I3Db01" | L | ... con 'I3D01' dentro
+    z = zlib.compress(('\n'.join(['I3D01'] + lines) + '\n').encode('ascii'), 9)
+    return b'I3Db01' + struct.pack('<Q', len(z)) + _unhide(z[::-1]) + binary
 
 def hidepart(lines, extra=b'', i3db=False):
     # SPEC 1.2: el bloque <hidden>: las lineas en zlib, el flujo AL REVES, y el
@@ -78,7 +83,56 @@ crc2 = zlib.crc32(two_j.tobytes(order='F')) & 0xffffffff
 two_j4 = two_j.reshape(4, 3, 2, 1, order='F')
 JLS1 = imagecodecs.jpegls_encode(np.ascontiguousarray(P[:2].T))  # media fila i: no es un plano entero
 
-CASES = [
+# (2026-11-30) el formato de ahora: la firma con version (DF102), <folded> (DF107), crc0
+# (DF106), shuffle (DF111), logical (DF112); y los LIMITES que la auditoria TS126 vio sin
+# probar (rejillas, fill, @a:b, <folded> que pasa del final por un byte, controles)
+SH = np.frombuffer(RAW, np.uint8).reshape(-1, 2).T.tobytes()          # RAW barajado por elemento (uint16)
+ZS = zlib.compress(SH, 6)
+crcZS0 = zlib.crc32(ZS) & 0xffffffff
+LOG = np.array([[0, 1, 1], [1, 0, 0], [1, 1, 0], [0, 0, 1]], np.uint8)        # 4 x 3, 0/1
+LOGJ = imagecodecs.jpegls_encode(np.ascontiguousarray(LOG.T))
+LOG4 = LOG.astype(bool).reshape(4, 3, 1, 1, order='F')
+CASES01 = [
+  ('ok magic I3D01',      text(G1 + ['data = <raw uint16 @0:23>'], magic='I3D01') + RAW,          ('ok', P4)),
+  ('ok I3D01 + comment',  text(G1 + ['data = <raw uint16 @0:23>'], magic='I3D01  # c') + RAW,     ('ok', P4)),
+  ('ok I3Db01',           hidden01(G1 + ['data = <raw uint16 @0:23>'], RAW),                    ('ok', P4)),
+  ('I3D02 is badMagic',   text(G1 + ['data = <raw uint16 @0:23>'], magic='I3D02') + RAW,          ('err', 'badMagic', 'magic')),
+  ('ok <folded> part',    text(G2v + [hline().replace('<hidden', '<folded')]) + RAW + HP,       ('ok', P4)),
+  ('<folded> as data',    text(G1 + ['data = <folded @0:23>']) + RAW,                            ('err', 'badDescriptor', 'key header only')),
+  ('ok crc0',             text(G1 + ['data = <raw uint16 @0:23 crc0 %08x crc %08x>' % (crc, crc)]) + RAW, ('ok', P4)),
+  ('bad crc0',            text(G1 + ['data = <raw uint16 @0:23 crc0 %08x>' % (crc ^ 1)]) + RAW,  ('err', 'badCRC', 'crc0')),
+  ('crc0 on <missing>',   text(G2 + ['data(:,:,1) = <raw uint16 @0:23>', 'data(:,:,2) = <missing crc0 00000000>']) + RAW, ('err', 'badDescriptor', 'crc0')),
+  ('ok zlib shuffle',     text(G1 + ['data = <zlib uint16 @0:%d shuffle crc0 %08x crc %08x>' % (len(ZS) - 1, crcZS0, crc)]) + ZS, ('ok', P4)),
+  ('shuffle on raw',      text(G1 + ['data = <raw uint16 @0:23 shuffle>']) + RAW,               ('err', 'badDescriptor', 'shuffle')),
+  ('zlib bytes after',    text(G1 + ['data = <zlib uint16 @0:%d>' % (len(Z) + 3)]) + Z + b'JUNK', ('err', 'badBlock', 'after its zlib stream')),
+  ('ok logical jpegls',   text(G1 + ['data = <jpegls logical @0:%d>' % (len(LOGJ) - 1)]) + LOGJ, ('ok', LOG4)),
+  ('logical not 0/1',     text(G1 + ['data = <raw logical @0:11>']) + bytes(range(12)),           ('err', 'badBlock', '0 and 1')),
+  ('control char',        text(G1 + ['info.a = "x\x01y"', 'data = <raw uint16 @0:23>']) + RAW,   ('err', 'badHeader', 'control character')),
+  ('+- number',           text(G1 + ['transform = +-5.0 2.0 3.0', 'data = <raw uint16 @0:23>']) + RAW, ('err', 'badNumber', 'number')),
+  ('grid two equal',      text(['X = 0.0 1.0 1.0 2.0'] + G1[1:] + ['data = <missing>']),          ('err', 'badGrid', 'increasing')),
+  ('grid with inf',       text(['X = 0.0 1.0 2.0 inf'] + G1[1:] + ['data = <missing>']),          ('err', 'badGrid', 'finite')),
+  ('grid 2^24+1 range',   text(['X = 0.0 : 1.0 : 16777216.0'] + G1[1:] + ['data = <missing>']), ('err', 'badGrid', 'at most 2^24')),
+  ('fill 128 in int8',    text(G2 + ['fill = 128', 'data(:,:,1) = <raw int8 @0:11>', 'data(:,:,2) = <missing>']) + RAW[:12], ('err', 'badHeader', 'does not fit')),
+  ('ok fill 127 in int8', text(G2 + ['fill = 127', 'data(:,:,1) = <raw int8 @0:11>', 'data(:,:,2) = <missing>']) + RAW[:12],
+                          ('ok', np.stack([np.frombuffer(RAW[:12], np.int8).reshape(4, 3, order='F'), np.full((4, 3), 127, np.int8)], axis=2).reshape(4, 3, 2, 1, order='F'))),
+  ('fill -1 in uint16',   text(G2 + ['fill = -1', 'data(:,:,1) = <raw uint16 @0:23>', 'data(:,:,2) = <missing>']) + RAW, ('err', 'badHeader', 'does not fit')),
+  ('@a:b with b = a-1',   text(G1 + ['data = <raw uint16 @5:4>']) + RAW,                         ('err', 'badDescriptor', 'b < a')),
+  ('<folded> one byte past', text(G2v + [hline(n=len(HP) + 1).replace('<hidden', '<folded')]) + RAW + HP, ('err', 'truncated', 'ends inside the <hidden> part')),
+]
+
+# (2026-12-01, la auditoria DF109) el tope de lo inflado baja a 16 MiB (I3Db y <folded>): una
+# cabecera oculta de 15 MB (una linea de comentario de espacios) se lee; una de 17 MB, badHeader
+def blank_(n): return '#' + ' ' * (n - 1)
+def folded_big(n):
+    hp = hidepart(['Z = 0.0', 'T = 0.0', blank_(n), 'data = <raw uint16 @0:23>'])
+    return text(G2v + [hline(n=len(hp)).replace('<hidden', '<folded')]) + RAW + hp
+CASES01 += [
+  ('ok I3Db inflates 15 MB', hidden01(G1 + [blank_(15000000), 'data = <raw uint16 @0:23>'], RAW), ('ok', P4)),
+  ('I3Db inflates 17 MB',    hidden01(G1 + [blank_(17000000), 'data = <raw uint16 @0:23>'], RAW), ('err', 'badHeader', 'inflates')),
+  ('ok <folded> 15 MB',      folded_big(15000000),                                                ('ok', P4)),
+  ('<folded> inflates 17 MB', folded_big(17000000),                                               ('err', 'badHeader', 'inflates')),
+]
+CASES = CASES01 + [
   # --- validos: lo que el lector TIENE que aceptar
   ('ok basic',            text(G1 + ['data = <raw uint16 @0:23>']) + RAW,                         ('ok', P4)),
   ('ok unknown key',      text(G1 + ['futurekey = 3', 'data = <raw uint16 @0:23>']) + RAW,        ('ok', P4)),
@@ -162,7 +216,7 @@ CASES = [
   ('two header entries',  text(G2v + [hline(), hline()]) + RAW + HP,                              ('err', 'badHeader', 'repeated key')),
   ('header in <hidden>',  text(G2v + [hline(len(hidepart(['header = <hidden @0:1>'])))]) + RAW + hidepart(['header = <hidden @0:1>']), ('err', 'badHeader', 'cannot hold another')),
   ('header( )',           text(G1 + ['header(1) = <hidden @0:1>', 'data = <raw uint16 @0:23>']) + RAW, ('err', 'badHeader', 'only data takes')),
-  ('header not <hidden>', text(G2v + ['header = <zlib @24:30>']) + RAW + HP,                      ('err', 'badDescriptor', 'takes a <hidden')),
+  ('header not <hidden>', text(G2v + ['header = <zlib @24:30>']) + RAW + HP,                      ('err', 'badDescriptor', 'takes a <folded')),   # <folded>, antes <hidden> (2026-11-30, DF107)
   ('<hidden> with a type', text(G2v + [hline(more=' uint8')]) + RAW + HP,                         ('err', 'badDescriptor', 'nothing else')),
   ('<hidden> past the end', text(G2v + [hline(n=len(HP) + 100)]) + RAW + HP,                      ('err', 'truncated', 'ends inside the <hidden> part')),
   ('<hidden> extra byte', text(G2v + [hline(n=len(HP) + 1)]) + RAW + hidepart(['Z = 0.0', 'T = 0.0', 'data = <raw uint16 @0:23>'], b'\0'), ('err', 'badHeader', 'after its zlib stream')),
@@ -175,7 +229,14 @@ CASES = [
   ('ok crc of the data',  text(G1 + ['data = <zlib uint16 @0:%d crc %08x>' % (len(Z) - 1, crc)]) + Z,  ('ok', P4)),
   ('crc of the file bytes', text(G1 + ['data = <zlib uint16 @0:%d crc %08x>' % (len(Z) - 1, crcZ)]) + Z, ('err', 'badCRC', 'badCRC')),
   ('crc on <missing>',    text(G2 + ['data(:,:,1) = <raw uint16 @0:23>', 'data(:,:,2) = <missing crc %08x>' % crc]) + RAW, ('err', 'badDescriptor', 'takes no crc')),
-  ('undefined variable',  text(G1 + ['data = <dicom uint16 "$NOPE$/x.dcm">']),                    ('err', 'badVariable', 'undefined variable')),
+  ('undefined variable',  text(G1 + ['$DICOMDIR$ = "."', 'data = <dicom uint16 "$DICOMDIR$/$NOPE$/x.dcm">']), ('err', 'badVariable', 'undefined variable')),
+  # SPEC 4 (2026-11-30, la auditoria FM118 / DF127): un <dicom> es "$DICOMDIR$/<relativa>" dentro de $DICOMDIR$
+  ('dicom without $DICOMDIR$', text(G1 + ['data = <dicom uint16 "x.dcm">']),                           ('err', 'outsidePath', 'does not start with $DICOMDIR$')),
+  ('dicom absolute',      text(G1 + ['data = <dicom uint16 "C:/Windows/win.ini">']),                   ('err', 'outsidePath', 'does not start with $DICOMDIR$')),
+  ('dicom climbs ..',     text(G1 + ['$DICOMDIR$ = "."', 'data = <dicom uint16 "$DICOMDIR$/../x.dcm">']), ('err', 'outsidePath', '')),
+  ('dicom a drive :',     text(G1 + ['$DICOMDIR$ = "."', 'data = <dicom uint16 "$DICOMDIR$/C:/x.dcm">']), ('err', 'outsidePath', '')),
+  ('dicom a device',      text(G1 + ['$DICOMDIR$ = "."', 'data = <dicom uint16 "$DICOMDIR$/CON">']),      ('err', 'outsidePath', '')),
+  ('dicom UNC DICOMDIR',  text(G1 + ['$DICOMDIR$ = "//127.0.0.1/x"', 'data = <dicom uint16 "$DICOMDIR$/x.dcm">']), ('err', 'outsidePath', 'network path')),
   ('jpegls near-lossless', text(G1 + ['data = <jpegls uint16 @0:%d>' % (len(NEAR) - 1)]) + NEAR,  ('err', 'badBlock', 'near-lossless')),
   # varios planos por <jpegls> (2026-10-14): planos i,j ENTEROS, y la imagen
   # como mucho 65535 x 65535 (el CharLS del navegador y el de imagecodecs no leen
@@ -243,7 +304,45 @@ try:
         bad = h is not None or ident != 'badInput'
         nbad += bad
         print(f'  {"FAIL" if bad else "ok  "} {name:22s} cpp: {"ok" if not bad else f"FAIL(handle {h}, [{ident}])"}')
+    # LA HEADERCRC (2026-11-30, la auditoria FM115): 'headercrc = xxxxxxxx' antes de '---', el
+    # CRC-32 de la cabecera normalizada (sin blancos fuera de comillas, sin comentarios, sin
+    # lineas vacias). Si no cuadra se lee IGUAL y se avisa: la DLL (i3d_header_crc -1) y el de
+    # referencia (warnings.warn). Lo que no la cambia: blancos, un comentario, una linea vacia,
+    # CRLF; lo que si: un valor, un espacio dentro de un texto entre comillas
+    HL = ['X = 0.0 : 1.0 : 3.0', 'Y = 0.0 : 1.0 : 2.0', 'Z = 0.0', 'T = 0.0', 'data = <raw uint16 @0:23>', 'info.PatientName = "MuÃ±oz JosÃ©"']
+    def sealed(lines): return lines + ['headercrc = ' + header_crc_hex('\n'.join(['I3D01'] + lines) + '\n')]
+    S0 = sealed(HL)
+    def body(lines, nl='\n'): return (nl.join(['I3D01'] + lines) + nl + '---' + nl).encode('utf-8') + RAW
+    CRC = [
+        ('crc: sealed',               body(S0),                                                              1),
+        ('crc: none',                 body(HL),                                                              0),
+        ('crc: CRLF',                 body(S0, '\r\n'),                                                      1),
+        ('crc: a comment added',      body(S0[:2] + ['# a note, by hand', ''] + S0[2:3] + ['T = 0.0  # ms'] + S0[4:]), 1),
+        ('crc: blanks changed',       body(['X   =  0.0  :  1.0  :  3.0', 'Y= 0.0 : 1.0 : 2.0'] + S0[2:]),             1),
+        ('crc: a value changed',      body(['X = 0.0 : 1.5 : 4.5'] + S0[1:]),                          -1),
+        ('crc: Z 0.0 -> 1.0',         body(S0[:2] + ['Z = 1.0'] + S0[3:]),                                   -1),
+        ('crc: a blank in a text',    body(S0[:5] + ['info.PatientName = "MuÃ±oz  JosÃ©"'] + S0[6:]), -1),
+        ('crc: not hexadecimal',      body(HL + ['headercrc = nothex!!']),                                   -1),
+        ('crc: uppercase hex',        body(S0[:-1] + [S0[-1].upper().replace('HEADERCRC', 'headercrc')]),     1),
+    ]
+    for name, content, want in CRC:
+        p = os.path.join(d, 'crc.i3d'); open(p, 'wb').write(content)
+        try:
+            F = i3d_ctypes.I3DFile(p); st, msg = F.header_crc(); a = F.data(); F.close()
+            c_ok = st == want and a.tobytes(order='F') == P4.tobytes(order='F') and ( ( 'reseal' in msg ) == ( want < 0 ) )
+            c_r = 'ok' if c_ok else f'FAIL({st} {msg[:60]})'
+        except i3d_ctypes.I3DCError as e: c_ok, c_r = False, f'FAIL([{e.ident}] {str(e)[:60]})'
+        with warnings.catch_warnings(record=True) as W:
+            warnings.simplefilter('always')
+            try:
+                I = read_i3d(p)
+                py_ok = I['header_crc'] == want and I['data'].tobytes(order='F') == P4.tobytes(order='F') and ( any( 'headercrc' in str(w.message) for w in W ) == ( want < 0 ) )
+                p_r = 'ok' if py_ok else f'FAIL({I["header_crc"]}, {len(W)} warnings)'
+            except Exception as e: py_ok, p_r = False, f'FAIL({type(e).__name__}: {str(e)[:60]})'
+        bad = not ( c_ok and py_ok )
+        nbad += bad
+        print(f'  {"FAIL" if bad else "ok  "} {name:22s} cpp: {c_r:30s} py: {p_r}')
 finally:
     shutil.rmtree(d, ignore_errors=True)
-print(f'{len(CASES) + 4} cases, {nbad} failed')
+print(f'{len(CASES) + 4 + len(CRC)} cases, {nbad} failed')
 sys.exit(1 if nbad else 0)

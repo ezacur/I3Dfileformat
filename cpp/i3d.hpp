@@ -31,7 +31,8 @@ struct Error : std::runtime_error {
   Error( const std::string &id_ , const std::string &msg ) : std::runtime_error( msg ) , id( id_ ) {}
 };
 
-enum class Type { int8 , uint8 , int16 , uint16 , int32 , uint32 , int64 , uint64 , single , double_ , none };
+// logical (2026-11-30, la auditoria DF112): bytes uint8 0/1, en <jpegls> como un uint8
+enum class Type { int8 , uint8 , int16 , uint16 , int32 , uint32 , int64 , uint64 , single , double_ , logical , none };
 const char *type_name( Type t );
 size_t      type_size( Type t );
 Type        type_from_name( const std::string &s );   // "int16" -> Type::int16; Type::none si no es un tipo
@@ -48,6 +49,9 @@ struct Descriptor {
   std::string path;                     // "path"
   bool        has_crc = false;          // crc XXXXXXXX: CRC-32 (el de zlib) de los bytes
   uint32_t    crc = 0;                  // DECODIFICADOS del bloque (SPEC 4): del dato, no del fichero
+  bool        has_crc0 = false;         // crc0 XXXXXXXX (2026-11-30, la auditoria DF106): el CRC-32 de los
+  uint32_t    crc0 = 0;                 // bytes TAL CUAL estan en el fichero, sin decodificar (opcional)
+  bool        shuffle = false;          // shuffle (2026-11-30, DF111): <zlib> de los bytes barajados por elemento
   int64_t     frame_lo = -1 , frame_hi = -1;
   std::string text;                     // el descriptor tal cual, para mensajes
 };
@@ -83,6 +87,17 @@ struct Info {
   std::string err , err_id;             // 'e': una variable que no existe, un $ sin pareja
 };
 
+// (2026-12-01, la auditoria DF104) el corregistro (SPEC 3.3), opcional, en un .i3d y en la
+// cabecera de un .mi3d: registration.target, un texto (a que se corregistra), y
+// registration.transformation, una afin como transform (12 numeros, la fila 4 es 0 0 0 1).
+// Lo que no esta, no esta: has_* false; una transformacion ausente es la identidad. Los
+// lectores NO la aplican: mundo_target = Reg_mi3d * Reg_i3d * A * [X;Y;Z;1]
+struct Registration {
+  bool has_target = false , has_transformation = false;
+  std::string target;
+  std::array<double,16> A{ { 1,0,0,0 , 0,1,0,0 , 0,0,1,0 , 0,0,0,1 } };   // por filas
+};
+
 class File {
 public:
   // overrides: variables $NOMBRE$ -> valor que MANDAN sobre las del fichero (asi
@@ -102,9 +117,18 @@ public:
   // la ruta de un descriptor, con las $VARIABLES$ sustituidas y resuelta
   // respecto al directorio del .i3d
   std::string resolve_path( const std::string &p ) const;
+  // la de un <dicom>, con la regla de SPEC 4 (2026-11-30, la auditoria FM118 y DF127): la
+  // ruta escrita es "$DICOMDIR$/..." y lo de detras de $DICOMDIR$ no sube ('..') ni es
+  // absoluto; un $DICOMDIR$ del FICHERO no es una ruta de red (//servidor) ni un
+  // dispositivo (//./). Si no, outsidePath. allow_any_path( true ): sin la regla, para
+  // quien abre un fichero suyo (el escritor, al verificar sus referencias)
+  std::string resolve_dicom_path( const std::string &p ) const;
+  void allow_any_path( bool a ){ any_path_ = a; }
+  bool any_path() const { return any_path_; }
 
   const std::vector<double> &grid( char axis ) const;      // 'X' 'Y' 'Z' 'T'
   const std::array<double,16> &transform() const { return A_; }   // por filas
+  const Registration &registration() const { return reg_; }        // DF104: registration.*
 
   // data
   const std::vector<int64_t> &data_shape() const { return shape_; }  // i j k t c...
@@ -150,6 +174,18 @@ public:
   std::vector<uint8_t> read_thumbnail() const;
   // los bytes DECODIFICADOS de un bloque, y si lleva crc, comprobados (badCRC)
   std::vector<uint8_t> read_bytes( const Descriptor &d , size_t expected ) const;
+  // cada bloque de data (y el thumbnail) leido y comprobado UNO A UNO, sin el volumen
+  // entero en memoria (2026-11-30, la auditoria FM105: i3dtool verify). Lanza el
+  // primer error
+  void verify_blocks() const;
+  // la version de la primera linea: 0 la de antes, 'I3D' / 'I3Db'; 1, 'I3D01' / 'I3Db01'
+  // (2026-11-30, la auditoria DF102)
+  int version() const { return version_; }
+  // la suma de comprobacion de la cabecera en texto, 'headercrc' (2026-11-30, la auditoria
+  // FM115): 0 no la lleva, 1 cuadra, -1 NO cuadra (o esta mal escrita). Un fichero que no
+  // cuadra se lee igual: es un AVISO, con su texto en header_crc_message()
+  int header_crc() const { return header_crc_; }
+  const std::string &header_crc_message() const { return header_crc_msg_; }
 
   // utilidades publicas, para la API en C y los tests
   static Descriptor parse_descriptor( const std::string &value , int line );
@@ -160,13 +196,20 @@ private:
   int64_t base_ = 0 , size_ = 0;                // la ventana del fichero: [base_, base_+size_)
   std::shared_ptr<const Source> src_;           // de un Source (en memoria...): path_ es solo un nombre
   bool hidden_ = false;
+  bool any_path_ = false;                       // resolve_dicom_path sin la regla de SPEC 4
+  int  version_ = 0;                            // 0: 'I3D', 1: 'I3D01'
+  int  header_crc_ = 0;                         // FM115: 0 sin headercrc, 1 cuadra, -1 no
+  std::string header_crc_msg_;
   std::map<std::string,std::string> vars_;      // "$NOMBRE$" -> valor (fichero + overrides)
+  std::map<std::string,bool> var_given_;        // "$NOMBRE$" -> la dio quien abre (overrides)
+  std::map<std::string,size_t> index_;          // la clave (sin ( )) -> su entrada: find() sin recorrer
   std::vector<uint8_t> read_dicom_( const Descriptor &d , size_t expected ) const;
   std::vector<uint8_t> decode_( const Descriptor &d , size_t expected ) const;
   int64_t b0_ = 0;
   std::vector<Entry> entries_;
   std::vector<double> X_ , Y_ , Z_ , T_;
   std::array<double,16> A_{};
+  Registration reg_;
   std::vector<Block> blocks_;
   std::vector<int64_t> shape_;
   Type type_ = Type::none;
@@ -213,9 +256,16 @@ public:
   const std::string &hidden_text() const { return hidden_text_; }   // su parte <hidden>, tal cual ("" si no la hay)
   int64_t binary_start() const { return b0_; }
   const std::string &path() const { return path_; }
+  // la headercrc de la cabecera del contenedor (FM115), como la de File
+  int header_crc() const { return header_crc_; }
+  const std::string &header_crc_message() const { return header_crc_msg_; }
+  // el corregistro del contenedor (DF104): registration.* de SU cabecera (no de los miembros)
+  const Registration &registration() const { return reg_; }
 
 private:
   std::string path_ , header_ , hidden_text_;
+  int header_crc_ = 0;  std::string header_crc_msg_;
+  Registration reg_;
   std::shared_ptr<const Source> src_;
   int64_t b0_ = 0 , size_ = 0;
   int N_ = 0;
@@ -243,17 +293,33 @@ public:
 
   void set_grid( char axis , const double *v , size_t n );       // sin darla: 0 : 1 : n-1
   void set_transform( const double *rows16 );                     // 4x4 por filas; sin darla: eye(4)
+  // el corregistro (SPEC 3.3; 2026-12-01, la auditoria DF104), opcional: a que se corregistra
+  // (un texto), y la afin que lleva esta imagen hacia el (4x4 por filas, la fila 4 = 0 0 0 1,
+  // 12 numeros finitos; si no, badTransform). Sin darlas, no se escriben
+  void set_registration_target( const std::string &target );
+  void set_registration_transformation( const double *rows16 );
   void set_data( const void *p , Type t , const std::vector<int64_t> &dims );   // i j k t c...
 
   // info.KEY (KEY sin el 'info.'): una cadena, o una lista de numeros; comment, al
   // final de la linea ("" ninguno)
+  // (2026-12-01, la auditoria DF120) el texto TAL CUAL: el escritor dobla cada '$' ('US$ 5' se
+  // lee 'US$ 5'). add_info_template: un texto con $VARIABLES$ ('$DICOMDIR$/a.dcm'), escrito sin
+  // tocar; cada '$' es '$$' o abre un $NOMBRE$ cerrado, si no badInput
   void add_info_text( const std::string &key , const std::string &value , int visible , const std::string &comment );
-  void add_info_numbers( const std::string &key , const double *v , size_t n , int visible , const std::string &comment );
+  void add_info_template( const std::string &key , const std::string &value , int visible , const std::string &comment );
+  // integers (2026-11-30, la auditoria MI122): el atributo es ENTERO por su VR (IS, US, SS, UL,
+  // SL...): sin '.0' (si alguno no es entero, todos como reales); false, REALES, con '.0'
+  void add_info_numbers( const std::string &key , const double *v , size_t n , int visible , const std::string &comment , bool integers = false );
+  // info.KEY = {...} o [...]: un valor JSON (RFC 8259) TAL CUAL, sin comillas (SPEC
+  // 7.1), en una linea y sin blancos alrededor; otra cosa es badInput. Lo usa
+  // write_I3D para el JSON de DICOM (PS3.18 F) de secuencias y nombres de persona
+  void add_info_json( const std::string &key , const std::string &json , int visible , const std::string &comment );
   // una lista con UN VALOR POR FILA, cada fila con su comentario. Sin comentarios
   // (nullptr) y con nk*nt filas: una por PLANO (k la mas rapida), y el comentario
   // de cada una lo pone write(): el bloque de data de ese plano
   void add_info_rows_text( const std::string &key , const std::vector<std::string> &values , const std::vector<std::string> *comments , int visible );
-  void add_info_rows_numbers( const std::string &key , const double *v , size_t n , const std::vector<std::string> *comments , int visible );   // todos enteros: como enteros
+  void add_info_rows_template( const std::string &key , const std::vector<std::string> &values , const std::vector<std::string> *comments , int visible );   // DF120
+  void add_info_rows_numbers( const std::string &key , const double *v , size_t n , const std::vector<std::string> *comments , int visible , bool integers = false );   // como add_info_numbers (MI122)
   // un comentario, EN EL SITIO donde se pide (la cabecera sale en el orden
   // canonico, no en el de las llamadas: el sitio es lo que se da antes o despues):
   //   "texto"    una linea '# texto' ENCIMA de lo SIGUIENTE que se de (rejilla,
@@ -301,8 +367,11 @@ public:
 
 private:
   void encode_( std::vector<std::vector<uint8_t>> &out ) const;
+  void add_text_( const std::string &key , const std::string &value , int visible , const std::string &comment , bool tmpl );
+  void add_rows_text_( const std::string &key , const std::vector<std::string> &values , const std::vector<std::string> *comments , int visible , bool tmpl );
   std::vector<double> G_[4];  bool hasG_[4] = { false , false , false , false };
   double A_[16] = { 1,0,0,0 , 0,1,0,0 , 0,0,1,0 , 0,0,0,1 };
+  Registration reg_;
   std::vector<uint8_t> D_;  Type type_ = Type::none;  std::vector<int64_t> dims_;
   std::vector<Item> info_;
   struct Thumb { std::vector<int64_t> dims; std::vector<uint8_t> v; };
@@ -318,6 +387,7 @@ private:
   std::map<std::pair<int64_t,int64_t>,std::string> refs_;
   std::string comment_;                          // el '  # ...' de la primera linea
   std::string blocks_ = "auto";  double maxb_ = 2147483647.0 - 8;
+  bool crc0_ = true;                             // Crc0 (default 1): el crc0 de cada bloque (DF106)
   bool hidden_ = false , verify_ = true , lazy_ = false;
   std::vector<std::pair<std::string,std::string>> vars_;   // set_variable, en orden
 };
@@ -339,9 +409,36 @@ namespace detail {
   std::vector<uint8_t> i3db_header( const std::string &text );    // la cabecera I3Db entera: "I3Db" | L | lo oculto (SPEC 1.1)
   std::string now_text();                                         // "2026-10-25 10:00:00"
   bool utf8_valid( const std::string &t );                        // UTF-8 valido, como lo exige el lector (SPEC 1)
+  bool json_valid( const std::string &s );                        // UN objeto o array JSON entero, sin blancos alrededor (SPEC 7.1)
+  std::string quote( const std::string &s );                      // un texto como lo escribe la cabecera: "..." con \" y \\
+  // las entradas registration.* (DF104), ya comprobadas: badHeader si estan mal escritas
+  Registration parse_registration( const std::vector<Entry> &E );
+  // sus lineas en la forma canonica (SPEC 9): target y la transformacion como transform,
+  // alineada y con sus comentarios de rotacion; badInput / badTransform si no vale
+  std::vector<std::string> registration_lines( const Registration &R );
   // la ruta UTF-8 para abrir, renombrar o borrar; en Windows, una larga (>= 200)
   // va con \\?\ y absoluta, que MAX_PATH (260) no la corte
   std::filesystem::path fs_path( const std::string &utf8 );
+  // la primera linea de una cabecera con la firma de ahora (2026-11-30, la auditoria
+  // DF102): 'I3D' -> 'I3D01', con su comentario; otra, tal cual
+  std::string magic_line( const std::string &first );
+  // el nombre de un bloque <folded> (antes <hidden>, 2026-11-30, DF107): uno u otro
+  bool is_folded( const std::string &encoding );
+  // los trozos que vienen de otro fichero, a o, con un solo buffer (FM113)
+  void copy_chunks( std::ostream &o , const std::vector<Chunk> &chunks , const std::string &dst );
+  // un texto para un 'set' de info.*: "..." con sus escapes y cada '$' como '$$' (FM119)
+  std::string quote_info( const std::string &s );
+  // algun <dicom> con una ruta RELATIVA (con las $VARIABLES$ del fichero): se resuelve
+  // desde la carpeta del fichero, y no puede ir a otra (lazyFolder, SPEC 14.8)
+  bool lazy_relative( const std::vector<Entry> &E );
+  // la carpeta de un fichero, para comparar (absoluta, en minusculas)
+  std::string folder_key( const std::string &f );
+  // la headercrc (2026-11-30, la auditoria FM115): de una cabecera en texto ENTERA (con su
+  // firma, sin el '---'), los 8 hexadecimales en minuscula del CRC-32 de su forma
+  // normalizada (SPEC 2); y la cabecera sellada: sin sus lineas 'headercrc' y con la
+  // nueva al final (la ultima antes del '---'). La firma es la primera linea
+  std::string header_crc_hex( const std::string &header );
+  std::string seal_header( const std::string &header );
 }
 
 } // namespace i3d

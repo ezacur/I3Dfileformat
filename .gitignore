@@ -16,3 +16,6 @@ dist/
 # (las DLL listas para MATLAB, en matlab/, si van en git)
 cpp/build/
 preview/build/
+
+# los logs de las corridas (antes se versionaban 14 de octubre; 2026-12-02 fuera)
+tests/*.log
