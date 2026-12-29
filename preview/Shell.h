@@ -69,8 +69,10 @@ struct Image {
 COLORREF PlaneColor(const std::string &n);
 std::string PlaneName(const std::array<double, 16> &A);       // slicePlaneName de DICOMstack
 bool ImageOf(const i3d::File &f, Image &im);                   // el thumbnail, o el corte central
-// bytes de un tipo del formato a float (NaN e Inf a 0)
-void ToFloat(const uint8_t *raw, i3d::Type t, size_t n, float *out);
+// lo que se descomprime como mucho de UN bloque para ensenar el primer instante (2026-12-28, ZC108)
+static const int64_t MAX_FRAME = 64LL << 20;
+// bytes de un tipo del formato a float (NaN e Inf a 0); false: un tipo que no conoce, sin tocar out
+bool ToFloat(const uint8_t *raw, i3d::Type t, size_t n, float *out);
 // el 2.o y el 98.o percentil (sobre una muestra)
 void Percentiles(const float *v, size_t n, float &lo, float &hi);
 

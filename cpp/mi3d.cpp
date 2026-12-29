@@ -122,6 +122,46 @@ static std::vector<uint8_t> hide_( const std::vector<std::string> &H ){
   return detail::hide_block( t );
 }
 
+// como mucho MAX_MEMBERS, el tope del lector, ANTES de escribir nada (2026-12-28, ZC109:
+// append al de 100 000 devolvia 0 y dejaba un contenedor que ya no se abria)
+static void count_ok_( int64_t n , const std::string &f ){
+  if( n > MAX_MEMBERS )
+    throw Error( "badInput" , "'" + f + "' would have " + i2s( n ) + " members, and a container has at most " + i2s( MAX_MEMBERS ) + ": nothing written" );
+}
+// los trozos de un fichero que aun no existe, como un Source: la cabecera compuesta pasa por el
+// lector antes de escribirla, como hace el escritor de .i3d (FM103; 2026-12-28, ZC109)
+struct ChunkSource : Source {
+  const std::vector<detail::Chunk> &C;  int64_t n = 0;
+  static int64_t len_( const detail::Chunk &c ){ return c.b ? (int64_t)c.b->size() : c.len; }
+  explicit ChunkSource( const std::vector<detail::Chunk> &c ) : C( c ){ for( const auto &x : C ) n += len_( x ); }
+  int64_t size() const override { return n; }
+  int64_t read( int64_t off , void *p , int64_t k ) const override {
+    int64_t got = 0 , at = 0;
+    for( const auto &x : C ){
+      const int64_t sz = len_( x ) , a = off + got - at;
+      if( got < k && a >= 0 && a < sz ){
+        const int64_t m = std::min( sz - a , k - got );
+        if( x.b ) std::memcpy( (char*)p + got , x.b->data() + a , (size_t)m );
+        else {
+          std::ifstream s( u8p( x.file ) , std::ios::binary );
+          s.seekg( x.off + a );
+          s.read( (char*)p + got , (std::streamsize)m );
+          if( s.gcount() != m ) return got + (int64_t)s.gcount();
+        }
+        got += m;
+      }
+      at += sz;
+      if( got >= k ) break;
+    }
+    return got;
+  }
+};
+static void reread_( const std::string &f , const std::vector<detail::Chunk> &ch ){
+  std::shared_ptr<const Source> src( new ChunkSource( ch ) );
+  try { Container check( src , f ); }
+  catch( const Error &e ){ throw Error( "internal" , "the writer made a container its reader refuses (nothing written): [" + e.id + "] " + e.what() ); }
+}
+
 static std::string tagsp_( const std::string &t ){ return t.empty() ? "" : t + " "; }
 
 // la cabecera rellena hasta R bytes con la reserva: '#' espacios LF, la headercrc (21 bytes,
@@ -175,6 +215,7 @@ static std::string close_sep_( const M &m ){ return "\n++++++ # " + m.tag + "\n"
 // el bloque <hidden> del resumen el ULTIMO. Los offsets son del binario, asi que la
 // cabecera no depende de su propia longitud: R = la justa + la reserva
 static void write_full_( const std::string &f , std::vector<M> L , int N , int64_t reserve , const std::string &comment , const Head &nhead ){
+  count_ok_( N , f );
   std::vector<std::string> V , H;
   summary_( L , V , H );
   const std::vector<uint8_t> hb = hide_( H );
@@ -196,6 +237,7 @@ static void write_full_( const std::string &f , std::vector<M> L , int N , int64
   const std::string head = text_( L , N , comment , V , ha , hz , (int64_t)h0.size() - 2 + reserve , nhead );
   const std::vector<uint8_t> hv( head.begin() , head.end() );
   ch[0].b = &hv;
+  reread_( f , ch );
   detail::write_atomic( f , ch );
 }
 
@@ -385,6 +427,15 @@ static bool commit_( const std::string &f , const Container &C , std::vector<M> 
     write_full_( f , L , N , reserve , comment , nhead );
     return true;
   }
+  // la cabecera nueva, por el lector, con el fichero como va a quedar (ZC109)
+  {
+    const std::vector<uint8_t> hv( head.begin() , head.end() );
+    std::vector<detail::Chunk> ch( 2 );
+    ch[0].b = &hv;
+    ch[1].file = f;  ch[1].off = R;  ch[1].len = pos0;
+    ch.insert( ch.end() , app.begin() , app.end() );
+    reread_( f , ch );
+  }
   // 1, 2: al final
   if( !app.empty() ){
     std::fstream o( u8p( f ) , std::ios::binary | std::ios::in | std::ios::out );
@@ -419,26 +470,55 @@ static bool commit_( const std::string &f , const Container &C , std::vector<M> 
 // UN ESCRITOR A LA VEZ (2026-11-30, la auditoria FM123: dos mi3d_append a la vez perdian
 // miembros y dejaban etiquetas que apuntaban a los datos del otro). Un fichero <f>.lock al
 // lado, abierto sin compartir y que se borra al cerrarse, durante toda la operacion:
-// append, remove, relabel, compact. Otro escritor espera (hasta 30 s) y si no, falla
+// append, remove, relabel, compact; y desde 2026-12-28 (ZC101: un append durante un anonymize en
+// el sitio devolvia 0 y se perdia) tambien write, anonymize, edit y reorder. Otro escritor
+// espera (hasta 30 s) y si no, falla. NO es recursivo: quien ya lo tiene llama a write_files_
+//   readonly: el de un src que solo se LEE. Si no se puede crear (una carpeta sin permiso, un
+// CD), se lee sin el, como cualquier lector; si lo tiene otro, se espera igual
 struct Lock {
 #ifdef _WIN32
   HANDLE h = INVALID_HANDLE_VALUE;
-  explicit Lock( const std::string &f ){
+  explicit Lock( const std::string &f , bool readonly = false ){
     const std::wstring p = detail::fs_path( f + ".lock" ).wstring();
+    int denied = 0;
     for( int t = 0 ; t < 600 ; t++ ){
       h = CreateFileW( p.c_str() , GENERIC_READ | GENERIC_WRITE , 0 , nullptr , OPEN_ALWAYS , FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE , nullptr );
       if( h != INVALID_HANDLE_VALUE ) return;
       const DWORD e = GetLastError();
-      if( e != ERROR_SHARING_VIOLATION && e != ERROR_ACCESS_DENIED ) break;
+      // 'acceso denegado' es otro que lo esta borrando (milisegundos) o una carpeta donde no se
+      // puede escribir: 2 s seguidos es lo segundo
+      denied = e == ERROR_ACCESS_DENIED ? denied + 1 : 0;
+      if( ( e != ERROR_SHARING_VIOLATION && e != ERROR_ACCESS_DENIED ) || denied >= 40 ){
+        if( readonly ) return;
+        throw Error( "cannotOpen" , "cannot write next to '" + f + "' (its .lock: Windows error " + std::to_string( e ) + ")" );
+      }
       std::this_thread::sleep_for( std::chrono::milliseconds( 50 ) );
     }
     throw Error( "busy" , "'" + f + "' is being written by another process (its .lock): try again" );
   }
   ~Lock(){ if( h != INVALID_HANDLE_VALUE ) CloseHandle( h ); }
 #else
-  explicit Lock( const std::string & ){}
+  explicit Lock( const std::string & , bool = false ){}
 #endif
   Lock( const Lock & ) = delete;  Lock &operator=( const Lock & ) = delete;
+};
+// el de dst y, si es otro fichero, el de src. Siempre en el mismo orden (el de sus rutas
+// canonicas): dos procesos, uno de A a B y otro de B a A, no se esperan el uno al otro
+struct Lock2 {
+  std::unique_ptr<Lock> a , b;
+  static std::string key_( const std::string &f ){
+    std::string n = u8p( f ).filename().u8string();
+    std::transform( n.begin() , n.end() , n.begin() , []( unsigned char c ){ return (char)tolower( c ); } );
+    return folder_( f ) + "/" + n;
+  }
+  Lock2( const std::string &src , const std::string &dst ){
+    const std::string s = key_( src ) , d = key_( dst );
+    std::error_code ec;
+    // el mismo fichero escrito de otra forma (mayusculas con acento, nombre corto 8.3): uno solo
+    if( s == d || std::filesystem::equivalent( u8p( src ) , u8p( dst ) , ec ) ){ a.reset( new Lock( dst ) );  return; }
+    if( s < d ){ a.reset( new Lock( src , true ) );  b.reset( new Lock( dst ) ); }
+    else       { a.reset( new Lock( dst ) );         b.reset( new Lock( src , true ) ); }
+  }
 };
 
 static int64_t reserve_( int64_t r ){
@@ -447,12 +527,19 @@ static int64_t reserve_( int64_t r ){
   return r;
 }
 
-void write( const std::string &f , const std::vector<std::string> &files , const std::vector<std::string> *tg , int64_t reserve ,
-            const std::string &comment , bool lazykeep ){
+// write de ficheros, con el Lock de f YA cogido (append lo tiene; ZC101)
+static void write_files_( const std::string &f , const std::vector<std::string> &files , const std::vector<std::string> *tg , int64_t reserve ,
+                          const std::string &comment , bool lazykeep ){
   if( files.empty() ) throw Error( "badInput" , "no files: give the .i3d files to put in the container" );
+  count_ok_( (int64_t)files.size() , f );
   std::vector<int> ns;  for( size_t i = 0 ; i < files.size() ; i++ ) ns.push_back( (int)i + 1 );
   std::vector<M> L = new_( f , files , ns , tg , lazykeep );
   write_full_( f , L , (int)files.size() , reserve_( reserve ) , comment_( comment , "mi3d_write" , L.size() ) , "" );
+}
+void write( const std::string &f , const std::vector<std::string> &files , const std::vector<std::string> *tg , int64_t reserve ,
+            const std::string &comment , bool lazykeep ){
+  Lock lk( f );
+  write_files_( f , files , tg , reserve , comment , lazykeep );
 }
 
 // lo mismo, con los miembros en memoria: cada uno se lee (su cabecera, para el
@@ -460,6 +547,8 @@ void write( const std::string &f , const std::vector<std::string> &files , const
 void write( const std::string &f , const std::vector<Stack> &stacks , int64_t reserve , const std::string &comment , bool lazykeep ,
             const std::string &nhead , const Registration *reg ){
   if( stacks.empty() ) throw Error( "badInput" , "no stacks: give the .i3d to put in the container" );
+  count_ok_( (int64_t)stacks.size() , f );
+  Lock lk( f );
   std::vector<M> L;
   for( size_t i = 0 ; i < stacks.size() ; i++ ){
     const Stack &s = stacks[i];
@@ -504,6 +593,7 @@ std::vector<edit::Change> anonymize_preview( const std::string &src , const edit
 }
 
 std::vector<edit::Change> anonymize( const std::string &src , const std::string &dst , const edit::Profile &P , const std::string &comment ){
+  Lock2 lk( src , dst );                                 // ZC101
   int N = 0;  std::unique_ptr<Container> C;
   Head nh;  std::vector<M> L = load_( src , N , C , nh );
   if( L.empty() ) throw Error( "badInput" , "'" + src + "' has no members" );
@@ -560,6 +650,7 @@ std::vector<edit::Change> edit_preview( const std::string &src , int n , const e
 }
 
 std::vector<edit::Change> edit( const std::string &src , const std::string &dst , int n , const edit::Script &S , const std::string &comment ){
+  Lock2 lk( src , dst );                                 // ZC101
   int N = 0;  std::unique_ptr<Container> C;
   Head nh;  std::vector<M> L = load_( src , N , C , nh );
   const M &m0 = find_( L , n , src );
@@ -589,6 +680,7 @@ std::vector<edit::Change> edit( const std::string &src , const std::string &dst 
 }
 
 void reorder( const std::string &src , const std::string &dst , const std::vector<int> &order , const std::string &comment ){
+  Lock2 lk( src , dst );                                 // ZC101
   int N = 0;  std::unique_ptr<Container> C;
   Head nh;  std::vector<M> L = load_( src , N , C , nh );
   if( order.size() != L.size() )
@@ -682,11 +774,12 @@ int append( const std::string &f , const std::vector<std::string> &files , const
   std::error_code ec;
   Lock lk( f );
   if( !std::filesystem::exists( u8p( f ) , ec ) ){
-    write( f , files , tg , reserve , comment , lazykeep );
+    write_files_( f , files , tg , reserve , comment , lazykeep );
     return 1;
   }
   int N = 0;  std::unique_ptr<Container> C;
   Head nh;  std::vector<M> L = load_( f , N , C , nh );
+  count_ok_( (int64_t)N + (int64_t)files.size() , f );
   std::vector<int> ns;  for( size_t i = 0 ; i < files.size() ; i++ ) ns.push_back( N + (int)i + 1 );
   std::vector<M> A = new_( f , files , ns , tg , lazykeep );
   L.insert( L.end() , A.begin() , A.end() );

@@ -1,7 +1,7 @@
 function real_jpegls( folder )
 %REAL_JPEGLS   a real series through write_I3D 'zlib' and 'jpegls', back through the MEX
 %
-%   real_jpegls( 'D:\DICOMS\...\serie' )
+%   real_jpegls( 'D:\DICOMS\estudio' )
 %
 % Los pixeles almacenados de la serie (dicomread, ordenados por InstanceNumber)
 % en un @I3D, escritos con write_I3D en zlib y en jpegls, y leidos con read_I3D

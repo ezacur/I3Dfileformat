@@ -2,7 +2,9 @@
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net8.0</TargetFramework>
+    <!-- con WinForms: las pruebas del MI3DEditor (EditorTests.cs; 2026-12-28) -->
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <PlatformTarget>x64</PlatformTarget>
@@ -10,6 +12,17 @@
 
   <ItemGroup>
     <ProjectReference Include="..\I3D\I3D.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- lo que prueba EditorTests.cs, ENLAZADO de sus fuentes, como hace MI3DEditor.csproj -->
+    <Compile Include="..\MI3DEditor\Document.cs" Link="Editor\Document.cs" />
+    <Compile Include="..\MI3DEditor\MainForm.cs" Link="Editor\MainForm.cs" />
+    <Compile Include="..\I3DExplorer\Model.cs" Link="Shared\Model.cs" />
+    <Compile Include="..\I3DExplorer\ImageView.cs" Link="Shared\ImageView.cs" />
+    <Compile Include="..\I3DExplorer\Navigator.cs" Link="Shared\Navigator.cs" />
+    <Compile Include="..\I3DExplorer\Planes.cs" Link="Shared\Planes.cs" />
+    <Compile Include="..\I3DExplorer\PlaneClouds.cs" Link="Shared\PlaneClouds.cs" />
   </ItemGroup>
 
 </Project>

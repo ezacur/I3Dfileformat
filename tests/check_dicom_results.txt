@@ -9,11 +9,11 @@ W: DcmMetaInfo: Group Length of Meta Information Header has incorrect value
 1.2.840.10008.1.2         16  16  15  1  1  0  EXACT
 1.2.840.10008.1.2.1        8   8   7  0  1  0  EXACT
 1.2.840.10008.1.2.1        8   8   7  0  1  1  EXACT
-1.2.840.10008.1.2.1        8   8   7  0  3  0  C++ read_I3D:unsupportedEncoding (SamplesPerPixel > 1: v0) -- <dicom> with SamplesPerPixel 3 is not supported yet: D:/DICOMS/MR 001/DICOM/000062D6/AA77D
-1.2.840.10008.1.2.1       16   8   7  1  1  0  DIFF  13 px differ, max |d| 256  (D:/DICOMS/_test_readers/gdcmData/gdcmData/MR16BitsAllocated_8BitsStored.dcm)
+1.2.840.10008.1.2.1        8   8   7  0  3  0  C++ read_I3D:unsupportedEncoding (SamplesPerPixel > 1: v0) -- <dicom> with SamplesPerPixel 3 is not supported yet: <corpus>/fichero01
+1.2.840.10008.1.2.1       16   8   7  1  1  0  DIFF  13 px differ, max |d| 256  (<corpus>/fichero02)
 1.2.840.10008.1.2.1       16  12  11  0  1  0  EXACT
 1.2.840.10008.1.2.1       16  12  11  0  1  1  EXACT
-1.2.840.10008.1.2.1       16  12  11  0  3  0  C++ read_I3D:unsupportedEncoding (SamplesPerPixel > 1: v0) -- <dicom> with SamplesPerPixel 3 is not supported yet: D:/DICOMS/_test_readers/gdcmData/gdcm
+1.2.840.10008.1.2.1       16  12  11  0  3  0  C++ read_I3D:unsupportedEncoding (SamplesPerPixel > 1: v0) -- <dicom> with SamplesPerPixel 3 is not supported yet: <corpus>/fichero03
 1.2.840.10008.1.2.1       16  14  13  0  1  0  REF MATLAB:badsubscript
 1.2.840.10008.1.2.1       16  14  13  1  1  0  EXACT
 1.2.840.10008.1.2.1       16  16  15  0  1  0  EXACT
@@ -25,7 +25,7 @@ In dicomread (line 91)
 In check_dicom (line 32)
 ] 
 1.2.840.10008.1.2.1.99    16  16  15  1  1  0  REF images:dicomread:unsupportedEncoding
-1.2.840.10008.1.2.2        8   8   7  0  3  0  C++ read_I3D:unsupportedEncoding (SamplesPerPixel > 1: v0) -- <dicom> with SamplesPerPixel 3 is not supported yet: D:/DICOMS/_test_readers/gdcmData/gdcm
+1.2.840.10008.1.2.2        8   8   7  0  3  0  C++ read_I3D:unsupportedEncoding (SamplesPerPixel > 1: v0) -- <dicom> with SamplesPerPixel 3 is not supported yet: <corpus>/fichero03
 1.2.840.10008.1.2.2       16  12  11  0  1  1  EXACT
 1.2.840.10008.1.2.2       16  16  15  0  1  0  EXACT
 1.2.840.10008.1.2.2       16  16  15  1  1  0  EXACT
@@ -33,9 +33,9 @@ In check_dicom (line 32)
 1.2.840.10008.1.2.4.203    8   8   7  0  3  0  REF images:dicomread:unsupportedEncoding
 W: DcmItem: Wrong VR for encapsulated PixelData (7fe0,0010), should be 'OB' instead of 'OW'
 1.2.840.10008.1.2.4.50     8   8   7  0  1  0  EXACT
-1.2.840.10008.1.2.4.50     8   8   7  0  3  0  C++ read_I3D:unsupportedEncoding (SamplesPerPixel > 1: v0) -- <dicom> with SamplesPerPixel 3 is not supported yet: D:/DICOMS/_test_readers/gdcmData/gdcm
-1.2.840.10008.1.2.4.50     8   8   7  0  3  1  C++ read_I3D:unsupportedEncoding (SamplesPerPixel > 1: v0) -- <dicom> with SamplesPerPixel 3 is not supported yet: D:/DICOMS/_test_readers/pydicom-data/
-1.2.840.10008.1.2.4.51     8   8   7  0  3  0  C++ read_I3D:unsupportedEncoding (SamplesPerPixel > 1: v0) -- <dicom> with SamplesPerPixel 3 is not supported yet: D:/DICOMS/_test_readers/gdcmData/gdcm
+1.2.840.10008.1.2.4.50     8   8   7  0  3  0  C++ read_I3D:unsupportedEncoding (SamplesPerPixel > 1: v0) -- <dicom> with SamplesPerPixel 3 is not supported yet: <corpus>/fichero03
+1.2.840.10008.1.2.4.50     8   8   7  0  3  1  C++ read_I3D:unsupportedEncoding (SamplesPerPixel > 1: v0) -- <dicom> with SamplesPerPixel 3 is not supported yet: <corpus>/fichero04
+1.2.840.10008.1.2.4.51     8   8   7  0  3  0  C++ read_I3D:unsupportedEncoding (SamplesPerPixel > 1: v0) -- <dicom> with SamplesPerPixel 3 is not supported yet: <corpus>/fichero03
 1.2.840.10008.1.2.4.51    12  12  11  0  1  0  EXACT
 [Warning: JPEG library error (12 bit), "Invalid SOS parameters for sequential JPEG".] 
 [> In readjpg (line 15)
@@ -48,7 +48,7 @@ In dicomread (line 91)
 In check_dicom (line 32)
 ] 
 W: Invalid SOS parameters for sequential JPEG
-1.2.840.10008.1.2.4.51    16  10   9  0  1  0  DIFF  2746872 px differ, max |d| 2048  (D:/DICOMS/_test_readers/gdcmData/gdcmData/D_CLUNIE_RG2_JPLY.dcm)
+1.2.840.10008.1.2.4.51    16  10   9  0  1  0  DIFF  2746872 px differ, max |d| 2048  (<corpus>/fichero05)
 [Warning: JPEG library error (12 bit), "Invalid SOS parameters for sequential JPEG".] 
 [> In readjpg (line 15)
 In imread/call_format_specific_reader (line 443)
@@ -60,7 +60,7 @@ In dicomread (line 91)
 In check_dicom (line 32)
 ] 
 W: Invalid SOS parameters for sequential JPEG
-1.2.840.10008.1.2.4.51    16  12  11  0  1  0  DIFF  27263 px differ, max |d| 2048  (D:/DICOMS/_test_readers/gdcmData/gdcmData/D_CLUNIE_MR1_JPLY.dcm)
+1.2.840.10008.1.2.4.51    16  12  11  0  1  0  DIFF  27263 px differ, max |d| 2048  (<corpus>/fichero06)
 1.2.840.10008.1.2.4.57    16  12  11  0  1  0  EXACT
 1.2.840.10008.1.2.4.57    16  16  15  1  1  0  EXACT
 [Warning: Attribute (FFFE,E000) has an illegal length (81511).
@@ -79,7 +79,7 @@ In dicomread>newDicomread (line 242)
 In dicomread (line 91)
 In check_dicom (line 32)] 
 W: DcmMetaInfo: No Group Length available in Meta Information Header
-1.2.840.10008.1.2.4.70     8   8   7  0  3  0  C++ read_I3D:unsupportedEncoding (SamplesPerPixel > 1: v0) -- <dicom> with SamplesPerPixel 3 is not supported yet: D:/DICOMS/_test_readers/gdcmData/gdcm
+1.2.840.10008.1.2.4.70     8   8   7  0  3  0  C++ read_I3D:unsupportedEncoding (SamplesPerPixel > 1: v0) -- <dicom> with SamplesPerPixel 3 is not supported yet: <corpus>/fichero03
 [Warning: JPEG library error (12 bit), "Premature end of JPEG file".] 
 [> In readjpg (line 15)
 In imread/call_format_specific_reader (line 443)
@@ -98,7 +98,7 @@ In dicomread>processEncapsulatedPixels (line 886)
 In dicomread>newDicomread (line 242)
 In dicomread (line 91)
 In check_dicom (line 32)] 
-1.2.840.10008.1.2.4.70    16  10   9  0  1  0  DIFF  3641837 px differ, max |d| 866  (D:/DICOMS/_test_readers/gdcmData/gdcmData/D_CLUNIE_RG2_JPLL.dcm)
+1.2.840.10008.1.2.4.70    16  10   9  0  1  0  DIFF  3641837 px differ, max |d| 866  (<corpus>/fichero07)
 [Warning: File not found or permission denied] 
 [> In dicomread>@()delete(tempfile) (line 1044)
 In onCleanup/delete (line 23)
@@ -126,7 +126,7 @@ In dicomread>processEncapsulatedPixels (line 886)
 In dicomread>newDicomread (line 242)
 In dicomread (line 91)
 In check_dicom (line 32)] 
-1.2.840.10008.1.2.4.70    16  15  14  0  1  0  DIFF  3543823 px differ, max |d| 60660  (D:/DICOMS/_test_readers/gdcmData/gdcmData/D_CLUNIE_RG1_JPLL.dcm)
+1.2.840.10008.1.2.4.70    16  15  14  0  1  0  DIFF  3543823 px differ, max |d| 60660  (<corpus>/fichero08)
 [Warning: File not found or permission denied] 
 [> In dicomread>@()delete(tempfile) (line 1044)
 In onCleanup/delete (line 23)
@@ -159,7 +159,7 @@ In dicomread>processEncapsulatedPixels (line 886)
 In dicomread>newDicomread (line 242)
 In dicomread (line 91)
 In check_dicom (line 32)] 
-1.2.840.10008.1.2.4.90     8   8   7  0  3  0  C++ read_I3D:unsupportedEncoding (SamplesPerPixel > 1: v0) -- DCMTK cannot decode the pixel data of 'D:/DICOMS/_test_readers/gdcmData/gdcmData/GDCMJ2K_T
+1.2.840.10008.1.2.4.90     8   8   7  0  3  0  C++ read_I3D:unsupportedEncoding (SamplesPerPixel > 1: v0) -- DCMTK cannot decode the pixel data of '<corpus>/fichero09
 [Warning: Attribute (FFFE,E000) has an illegal length (3742501).
 Switching to a safe reading mode.  This operation may fail.] 
 [> In dicomread>newDicomread (line 207)
@@ -179,7 +179,7 @@ W: DcmItem: Invalid Element (0005,0006) found in data set
 W: DcmItem: Invalid Element (0005,000b) found in data set
 W: DcmItem: Wrong VR for encapsulated PixelData (7fe0,0010), should be 'OB' instead of 'OW'
 W: DcmSequenceOfItems: Length of item in sequence PixelData (7fe0,0010) is odd
-1.2.840.10008.1.2.4.90    16  12  11  0  1  0  C++ read_I3D:unsupportedEncoding  -- DCMTK cannot decode the pixel data of 'D:/DICOMS/_test_readers/gdcmData/gdcmData/NM_Kakadu
+1.2.840.10008.1.2.4.90    16  12  11  0  1  0  C++ read_I3D:unsupportedEncoding  -- DCMTK cannot decode the pixel data of '<corpus>/fichero10
 [Warning: File not found or permission denied] 
 [> In dicomread>@()delete(tempfile) (line 1044)
 In onCleanup/delete (line 23)
@@ -261,7 +261,7 @@ In dicomread>newDicomread (line 242)
 In dicomread (line 91)
 In check_dicom (line 32)] 
 W: DcmItem: Wrong VR for encapsulated PixelData (7fe0,0010), should be 'OB' instead of 'OW'
-1.2.840.10008.1.2.4.90    16  12  11  0  1  1  C++ read_I3D:unsupportedEncoding  -- DCMTK cannot decode the pixel data of 'D:/DICOMS/_test_readers/pydicom-data/emri_small_jpe
+1.2.840.10008.1.2.4.90    16  12  11  0  1  1  C++ read_I3D:unsupportedEncoding  -- DCMTK cannot decode the pixel data of '<corpus>/fichero11
 [Warning: File not found or permission denied] 
 [> In dicomread>@()delete(tempfile) (line 1044)
 In onCleanup/delete (line 23)
@@ -270,7 +270,7 @@ In dicomread>processEncapsulatedPixels (line 886)
 In dicomread>newDicomread (line 242)
 In dicomread (line 91)
 In check_dicom (line 32)] 
-1.2.840.10008.1.2.4.90    16  16  15  0  1  0  C++ read_I3D:unsupportedEncoding  -- DCMTK cannot decode the pixel data of 'D:/DICOMS/_test_readers/gdcmData/gdcmData/DX_J2K_0P
+1.2.840.10008.1.2.4.90    16  16  15  0  1  0  C++ read_I3D:unsupportedEncoding  -- DCMTK cannot decode the pixel data of '<corpus>/fichero12
 [Warning: File not found or permission denied] 
 [> In dicomread>@()delete(tempfile) (line 1044)
 In onCleanup/delete (line 23)
@@ -279,7 +279,7 @@ In dicomread>processEncapsulatedPixels (line 886)
 In dicomread>newDicomread (line 242)
 In dicomread (line 91)
 In check_dicom (line 32)] 
-1.2.840.10008.1.2.4.90    16  16  15  1  1  0  C++ read_I3D:unsupportedEncoding  -- DCMTK cannot decode the pixel data of 'D:/DICOMS/_test_readers/gdcmData/gdcmData/D_CLUNIE_
+1.2.840.10008.1.2.4.90    16  16  15  1  1  0  C++ read_I3D:unsupportedEncoding  -- DCMTK cannot decode the pixel data of '<corpus>/fichero13
 [Warning: File not found or permission denied] 
 [> In dicomread>@()delete(tempfile) (line 1044)
 In onCleanup/delete (line 23)
@@ -288,7 +288,7 @@ In dicomread>processEncapsulatedPixels (line 886)
 In dicomread>newDicomread (line 242)
 In dicomread (line 91)
 In check_dicom (line 32)] 
-1.2.840.10008.1.2.4.91    16  12  11  0  1  0  C++ read_I3D:unsupportedEncoding  -- DCMTK cannot decode the pixel data of 'D:/DICOMS/_test_readers/gdcmData/gdcmData/ELSCINT1_
+1.2.840.10008.1.2.4.91    16  12  11  0  1  0  C++ read_I3D:unsupportedEncoding  -- DCMTK cannot decode the pixel data of '<corpus>/fichero14
 [Warning: File not found or permission denied] 
 [> In dicomread>@()delete(tempfile) (line 1044)
 In onCleanup/delete (line 23)
@@ -298,7 +298,7 @@ In dicomread>newDicomread (line 242)
 In dicomread (line 91)
 In check_dicom (line 32)] 
 W: DcmItem: Wrong VR for encapsulated PixelData (7fe0,0010), should be 'OB' instead of 'OW'
-1.2.840.10008.1.2.4.91    16  16  15  0  1  0  C++ read_I3D:unsupportedEncoding  -- DCMTK cannot decode the pixel data of 'D:/DICOMS/_test_readers/gdcmData/gdcmData/OsirixFak
+1.2.840.10008.1.2.4.91    16  16  15  0  1  0  C++ read_I3D:unsupportedEncoding  -- DCMTK cannot decode the pixel data of '<corpus>/fichero15
 [Warning: File not found or permission denied] 
 [> In dicomread>@()delete(tempfile) (line 1044)
 In onCleanup/delete (line 23)
@@ -307,7 +307,7 @@ In dicomread>processEncapsulatedPixels (line 886)
 In dicomread>newDicomread (line 242)
 In dicomread (line 91)
 In check_dicom (line 32)] 
-1.2.840.10008.1.2.4.91    16  16  15  1  1  0  C++ read_I3D:unsupportedEncoding  -- DCMTK cannot decode the pixel data of 'D:/DICOMS/_test_readers/gdcmData/gdcmData/D_CLUNIE_
+1.2.840.10008.1.2.4.91    16  16  15  1  1  0  C++ read_I3D:unsupportedEncoding  -- DCMTK cannot decode the pixel data of '<corpus>/fichero13
 [Warning: Not enough RLE data.  The output will be padded.] 
 [> In dicomread>decompressRleFrame (line 1111)
 In dicomread>processEncapsulatedPixels (line 886)
@@ -317,9 +317,9 @@ In check_dicom (line 32)
 ] 
 W: DcmRLECodecDecoder: Detected fragmented RLE compressed pixel data, which is not allowed in DICOM
 W: DcmRLECodecDecoder: RLE decoder is finished but has produced insufficient data for this stripe, filling remaining pixels
-1.2.840.10008.1.2.5        8   8   7  0  1  0  DIFF  1 px differ, max |d| 248  (D:/DICOMS/_test_readers/gdcmData/gdcmData/ALOKA_SSD-8-MONO2-RLE-SQ.dcm)
+1.2.840.10008.1.2.5        8   8   7  0  1  0  DIFF  1 px differ, max |d| 248  (<corpus>/fichero16)
 1.2.840.10008.1.2.5        8   8   7  0  1  1  EXACT
-1.2.840.10008.1.2.5        8   8   7  0  3  0  C++ read_I3D:unsupportedEncoding (SamplesPerPixel > 1: v0) -- <dicom> with SamplesPerPixel 3 is not supported yet: D:/DICOMS/_test_readers/gdcmData/gdcm
+1.2.840.10008.1.2.5        8   8   7  0  3  0  C++ read_I3D:unsupportedEncoding (SamplesPerPixel > 1: v0) -- <dicom> with SamplesPerPixel 3 is not supported yet: <corpus>/fichero03
 1.2.840.10008.1.2.5       16  10   9  0  1  0  EXACT
 1.2.840.10008.1.2.5       16  12  11  0  1  0  EXACT
 1.2.840.10008.1.2.5       16  12  11  0  1  1  EXACT
@@ -328,7 +328,7 @@ W: DcmItem: Wrong VR for encapsulated PixelData (7fe0,0010), should be 'OB' inst
 1.2.840.10008.1.2.5       16  16  15  0  1  0  EXACT
 1.2.840.10008.1.2.5       16  16  15  0  1  1  EXACT
 1.2.840.10008.1.2.5       16  16  15  1  1  0  EXACT
-1.2.840.113619.5.2         8   8   7  0  1  1  DIFF  8644534 px differ, max |d| 225  (D:/DICOMS/_test_readers/gdcmData/gdcmData/GE_DLX-8-MONO2-PrivateSyntax.dcm)
+1.2.840.113619.5.2         8   8   7  0  1  1  DIFF  8644534 px differ, max |d| 225  (<corpus>/fichero17)
 W: DcmItem: Length of element (0008,0020) is odd
 W: DcmItem: Length of element (0008,0022) is odd
 W: DcmItem: Length of element (0008,0023) is odd

@@ -65,7 +65,7 @@ function code = convert_to_MI3D_cli( varargin )
 % la libreria); aqui, ese primer argumento llama a DICOMchild.serve( <carpeta> ) y sale, sin
 % vigilante ni nada mas.
 %
-% En MATLAB tambien vale:  convert_to_MI3D_cli( 'D:\DICOMS\x' , 'E:\out' , '-t1' )
+% En MATLAB tambien vale:  convert_to_MI3D_cli( 'D:\DICOMS\estudio' , 'E:\out' , '-t1' )
 %
 % See also convert_to_MI3D, build_convert.
 

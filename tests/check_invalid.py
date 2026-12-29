@@ -237,6 +237,10 @@ CASES = CASES01 + [
   ('dicom a drive :',     text(G1 + ['$DICOMDIR$ = "."', 'data = <dicom uint16 "$DICOMDIR$/C:/x.dcm">']), ('err', 'outsidePath', '')),
   ('dicom a device',      text(G1 + ['$DICOMDIR$ = "."', 'data = <dicom uint16 "$DICOMDIR$/CON">']),      ('err', 'outsidePath', '')),
   ('dicom UNC DICOMDIR',  text(G1 + ['$DICOMDIR$ = "//127.0.0.1/x"', 'data = <dicom uint16 "$DICOMDIR$/x.dcm">']), ('err', 'outsidePath', 'network path')),
+  # la ruta ya sustituida (2026-12-28, la auditoria ZC106): "/" + "/servidor/..." es //servidor/...
+  ('dicom UNC by joining', text(G1 + ['$DICOMDIR$ = "/"', 'data = <dicom uint16 "$DICOMDIR$/127.0.0.1/x/x.dcm">']), ('err', 'outsidePath', 'network path')),
+  ('dicom UNC by joining, \\', text(G1 + ['$DICOMDIR$ = "\\\\"', 'data = <dicom uint16 "$DICOMDIR$\\\\127.0.0.1/x/x.dcm">']), ('err', 'outsidePath', '')),
+  ('dicom UNC, NT prefix', text(G1 + ['$DICOMDIR$ = "/??/UNC/127.0.0.1"', 'data = <dicom uint16 "$DICOMDIR$/x/x.dcm">']), ('err', 'outsidePath', 'network path')),
   ('jpegls near-lossless', text(G1 + ['data = <jpegls uint16 @0:%d>' % (len(NEAR) - 1)]) + NEAR,  ('err', 'badBlock', 'near-lossless')),
   # varios planos por <jpegls> (2026-10-14): planos i,j ENTEROS, y la imagen
   # como mucho 65535 x 65535 (el CharLS del navegador y el de imagecodecs no leen

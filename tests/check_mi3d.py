@@ -3,7 +3,9 @@
 # de out_roundtrip como miembros (en texto, con parte <hidden>, I3Db), buenos y
 # malos.
 #
-#   python check_mi3d.py
+#   python check_mi3d.py [--fixtures DIR]   DIR: los .i3d de check_roundtrip (por defecto
+#                                           tests\out_roundtrip, que ya no esta en git: 2026-12-28, ZE105)
+#   python check_mi3d.py DIR                 solo los .mi3d de DIR, leidos por los dos lectores
 #
 # Un miembro bueno se compara con su .i3d ORIGINAL leido por el mismo lector:
 # data, rejillas, entradas y cabecera. Un caso malo dice el identificador que
@@ -16,9 +18,16 @@ import i3d_ctypes
 from read_i3d import read_i3d, read_mi3d, _unhide, SEED_HIDDEN, MULT_HIDDEN
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+ARGS = sys.argv[1:]
 SRC = os.path.join(HERE, 'out_roundtrip')
+if '--fixtures' in ARGS:
+    q = ARGS.index('--fixtures')
+    if q + 1 >= len(ARGS): sys.exit('check_mi3d.py: --fixtures needs a folder')
+    SRC = ARGS[q + 1];  del ARGS[q:q + 2]
 # un .i3d en texto, uno con parte <hidden> y uno I3Db
 FILES = ['int16_rot_canon.i3d', 'double_tensor_hidden.i3d', 'single_rgb_chunked.i3d', 'int16_rot_hidden.i3d']
+gone = [f for f in FILES if not os.path.isfile(os.path.join(SRC, f))]
+if gone: sys.exit('check_mi3d.py: no %s in %s: run check_roundtrip( DIR ) in MATLAB and give that DIR with --fixtures (run_all does)' % (', '.join(gone), SRC))
 RAW = {f: open(os.path.join(SRC, f), 'rb').read() for f in FILES}
 assert RAW['int16_rot_hidden.i3d'][:4] == b'I3Db'
 
@@ -80,7 +89,7 @@ def agree(dn):
     print('%d failed' % bad)
     return bad
 
-if len(sys.argv) > 1: sys.exit(1 if agree(sys.argv[1]) else 0)
+if ARGS: sys.exit(1 if agree(ARGS[0]) else 0)
 
 TMP = tempfile.mkdtemp(prefix='mi3d_')
 fails = []

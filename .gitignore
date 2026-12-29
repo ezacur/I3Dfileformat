@@ -19,3 +19,6 @@ preview/build/
 
 # los logs de las corridas (antes se versionaban 14 de octubre; 2026-12-02 fuera)
 tests/*.log
+
+# la lista de dicom_variety.py: rutas del corpus, con nombres de carpetas de pacientes (2026-12-28, ZD115)
+tests/dicom_variety.txt

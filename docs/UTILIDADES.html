@@ -340,7 +340,7 @@ mi3d\PidSYN102-M-1958.Cardiac MR.mi3d   <span class="t-bad">[the file name conta
 edad, fecha, descripción del estudio, modalidad, plano y tamaño (I×J×K×T), stacks, imágenes (cortes × instantes) y bytes. Un clic en
 la cabecera de una columna ordena por ella, en todos los niveles.</li>
 <li><b>Compacta</b>: una rama con un único hijo es una sola fila (<code>Paciente › Estudio.mi3d</code>).</li>
-<li>Cada stack lleva el <b>color de su plano</b>: <code>AX</code> <code>COR</code> <code>SAG</code> si la normal está a menos de 1e-3 rad de un
+<li>Cada stack lleva el <b>color de su plano</b>: <code>AX</code> <code>COR</code> <code>SAG</code> si la normal está a menos de 0,02 rad (1,15°) de un
 eje del paciente; si no, la vista cardiaca más cercana <code>sa</code> <code>hla</code> <code>vla</code> <code>lvot</code> (calculado de la
 transformación, como <code>slicePlaneName</code> de DICOMstack).</li>
 <li><b>Unused</b> (debajo): lo que estorba. El botón central, <kbd>Supr</kbd> o clic derecho › <i>Move to unused</i> mueve un stack,
@@ -400,7 +400,8 @@ i3dtool -- utilities for .i3d and .mi3d files (SPEC.md)
   i3dtool append    F.mi3d A.i3d [...] [--comment C]            at the end of an existing one (created if missing)
   i3dtool remove    F.mi3d N [N ...] [--compact [--renumber]]   take members out (they become holes)
   i3dtool compact   F.mi3d [--renumber]                         drop unreferenced bytes (and the holes)
-  i3dtool extract   F.mi3d [N ...] [--outdir D]                 members to separate .i3d files
+  i3dtool extract   F.mi3d [N ...] [--outdir D] [--overwrite] [--lazy-keep]   members to separate .i3d
+                    files; writes nothing if one of them already exists, unless --overwrite
   i3dtool dump      F [--member N] [--no-hidden]                the header as text, and its hidden part
   i3dtool verify    F|DIR [...]                                 read everything: data, thumbnail, crc, headercrc
   i3dtool reseal    F|DIR [...]                                 redo the headercrc of a header edited by hand
@@ -587,7 +588,8 @@ la cabecera con su <code>headercrc</code> nueva.</p>
 <span class="t-ok">ok</span>    .\loose_axial_I3Db.i3d  [96 x 96 x 20 x 1 int16, thumbnail]
 <span class="t-prompt">C:\estudios&gt;</span><span class="t-cursor"> </span></pre></figure>
 </section><section id="extract"><h2>extract — sacar miembros</h2>
-<p class="syntax">i3dtool extract F.mi3d [N ...] [--outdir D]</p>
+<p class="syntax">i3dtool extract F.mi3d [N ...] [--outdir D] [--overwrite]</p>
+<p>Si uno de los ficheros de salida ya existe, no se escribe ninguno y termina con código 1; con <code>--overwrite</code> se sustituyen.</p>
 <p>Copia cada miembro, byte a byte, a un <code>.i3d</code> independiente llamado
 <code>&lt;contenedor&gt;.&lt;NNN&gt;.&lt;etiqueta&gt;.i3d</code>. Sin números, todos los miembros (los huecos se saltan). Sin
 <code>--outdir</code>, junto al contenedor. El fichero extraído es idéntico al que se metió con <code>pack</code>.</p>

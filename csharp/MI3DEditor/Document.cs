@@ -18,6 +18,10 @@ public sealed class Document : IDisposable
     public string? SavePath;         // donde escribe Guardar; null: nuevo, Guardar pregunta
     public readonly string Work;     // la copia de trabajo
     public bool Dirty;
+    // como estaba SavePath al abrirlo o guardarlo (tamano y fecha): Guardar no sustituye lo que otro
+    // haya escrito desde entonces (2026-12-28, ZD114: un append de i3dtool se perdia sin aviso)
+    (long Length, DateTime Time)? saved;
+    static (long, DateTime)? Stamp(string f) { var i = new FileInfo(f); return i.Exists ? (i.Length, i.LastWriteTimeUtc) : null; }
     public List<Page> Pages = [];
     public List<I3DEntry> Common = [];   // el resumen del contenedor: lo comun a todas las paginas
 
@@ -37,6 +41,7 @@ public sealed class Document : IDisposable
         {
             if (files.Length == 1 && files[0].EndsWith(".mi3d", StringComparison.OrdinalIgnoreCase))
             {
+                d.saved = Stamp(files[0]);                 // antes de copiar: si cambia a mitad, se nota
                 File.Copy(files[0], d.Work, overwrite: true);
                 d.SavePath = Path.GetFullPath(files[0]);
             }
@@ -151,13 +156,30 @@ public sealed class Document : IDisposable
         return r;
     }
 
-    /// <summary>Guardar: la copia de trabajo, compactada (sin huecos ni bytes sin referencia), a dst.</summary>
-    public void Save(string dst)
+    /// <summary>dst es el fichero que se abrio (o se guardo) y ya no esta como entonces.</summary>
+    public bool ChangedOnDisk(string dst) =>
+        SavePath != null && string.Equals(Path.GetFullPath(dst), SavePath, StringComparison.OrdinalIgnoreCase)
+        && Stamp(dst) is { } now && now != saved;
+
+    /// <summary>Guardar: la copia de trabajo, compactada (sin huecos ni bytes sin referencia), a dst.
+    /// Si otro programa cambio dst desde que se abrio, un error (ZD114).</summary>
+    public void Save(string dst) => Save(dst, force: false);
+
+    /// <summary>Guardar; force: aunque dst haya cambiado desde que se abrio (se pregunto antes).</summary>
+    public void Save(string dst, bool force)
     {
+        void Check() { if (!force && ChangedOnDisk(dst)) throw new I3DException("changed", $"'{dst}' was changed by another program after it was opened here: nothing saved"); }
+        Check();
         MI3DEdit.Compact(Work, renumber: true);
         string tmp = dst + ".saving";
-        File.Copy(Work, tmp, overwrite: true);
-        File.Move(tmp, dst, overwrite: true);
+        try
+        {
+            File.Copy(Work, tmp, overwrite: true);
+            Check();                                       // y otra vez, justo antes de sustituirlo
+            File.Move(tmp, dst, overwrite: true);
+        }
+        catch { try { File.Delete(tmp); } catch { } throw; }
+        saved = Stamp(dst);
         using (MI3DFile.Open(dst)) { }                     // que se lee
         SavePath = Path.GetFullPath(dst);
         Dirty = false;

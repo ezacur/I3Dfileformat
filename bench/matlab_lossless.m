@@ -1,7 +1,7 @@
 function matlab_lossless( folder )
 %MATLAB_LOSSLESS   what MATLAB itself can write losslessly: ratio, exactness, time
 %
-%   matlab_lossless( 'D:\DICOMS\...\serie' )
+%   matlab_lossless( 'D:\DICOMS\estudio' )
 %
 % Corte a corte, sobre los pixeles ALMACENADOS de una serie (uint16 sin
 % rescale), con lo que MATLAB escribe de serie: imwrite JPEG lossless 16 bits

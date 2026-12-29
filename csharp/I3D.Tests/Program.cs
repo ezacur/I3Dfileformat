@@ -4,6 +4,7 @@
 // thumbnail e info. Mas los errores con su Id.
 //
 //   dotnet run --project I3D.Tests -- <dir de referencias> <dir de especiales>
+//   dotnet run --project I3D.Tests -- --editor      el MI3DEditor y los planos (EditorTests.cs)
 //
 // Las referencias las genera tests/make_cs_refs.py (con read_i3d.py) que, para cada
 // fichero, escribe <tag>.json (tipo, forma, rejillas y transform en hex, info,
@@ -57,6 +58,7 @@ static class Program
 
     static int Main( string[] args )
     {
+        if( args.Length > 0 && args[0] == "--editor" ) return EditorTests.Run();
         string refDir = args.Length > 0 ? args[0] : throw new ArgumentException( "usage: I3D.Tests <refDir> <specialDir>" );
         string specialDir = args.Length > 1 ? args[1] : throw new ArgumentException( "usage: I3D.Tests <refDir> <specialDir>" );
 

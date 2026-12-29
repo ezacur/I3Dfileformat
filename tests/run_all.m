@@ -68,9 +68,14 @@ function ok = run_all( varargin )
   else,              runT( 'check_convert_cli.m (exe)' , @() wrap( @() check_convert_cli( dirOf( 'cli' ) , EXE ) ) );
   end
   runT( 'check_invalid.py'      , @() py( 'check_invalid.py' ) );
-  runT( 'check_mi3d.py'         , @() py( 'check_mi3d.py' ) );
+  runT( 'check_mi3d.py'         , @() py( 'check_mi3d.py' , '--fixtures' , dirOf( 'roundtrip' ) ) );   % sobre lo que dejo check_roundtrip (2026-12-28, ZE105)
   runT( 'check_edit.py'         , @() py( 'check_edit.py' ) );
   runT( 'check_dicom_fixtures.py' , @() py( 'check_dicom_fixtures.py' ) );
+  % la extension del Explorador, sin registrarla: solo si esta compilada (preview\build.bat). Si no
+  % lo esta, se DICE (2026-12-28, la auditoria ZC107, ZC108, ZC110 y ZE102)
+  if isfile( fullfile( here , '..' , 'preview' , 'build' , 'I3DShell.dll' ) ), runT( 'check_preview.py' , @() py( 'check_preview.py' ) );
+  else, fprintf( 'NOT RUN  check_preview.py: no preview\\build\\I3DShell.dll (preview\\build.bat)\n' );
+  end
   % check_anonymize.py sobre lo que dejo check_roundtrip (sus .i3d)
   runT( 'check_anonymize.py'    , @() anon_() );
   function r = anon_()

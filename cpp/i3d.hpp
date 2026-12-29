@@ -140,6 +140,9 @@ public:
   std::vector<int64_t> first_frame_shape() const;
   size_t  first_frame_bytes() const;
   void    read_first_frame( void *out , size_t nbytes ) const;
+  // los bytes, ya descomprimido, del bloque MAS GRANDE que corta el primer instante: leerlo
+  // decodifica esos bloques enteros, aunque el instante sea pequeno (2026-12-28, ZC108)
+  uint64_t first_frame_max_block() const;
   const std::vector<Block> &blocks() const { return blocks_; }
   std::vector<const Block*> missing() const;
 
@@ -232,6 +235,9 @@ private:
 //   C.count()                               // N, el mayor n declarado
 //   C.present( 5 )                          // false si es un hueco
 //   i3d::File F = C.open( 2 );              // el miembro 2, como un .i3d
+// como mucho 100 000 miembros (SPEC 14.2, FM107): el lector lo exige, y mi3d.cpp lo comprueba
+// antes de escribir (2026-12-28, ZC109)
+constexpr int MAX_MEMBERS = 100000;
 struct Member {
   Descriptor desc;                      // <i3d @a:b [crc X]>; offset desde el binario
   int64_t length = 0;                   // ya resuelta (@a+Inf / @a:EOF incluidas)

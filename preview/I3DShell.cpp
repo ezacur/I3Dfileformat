@@ -83,15 +83,18 @@ std::string PlaneName(const std::array<double, 16> &A)
     if (!(L > 0) || !std::isfinite(L)) return "unk";
     for (double &x : n) x /= L;
     const double z[3] = { 0, 0, 1 }, y[3] = { 0, 1, 0 }, x[3] = { 1, 0, 0 };
-    if (D2(n, z) < 1e-3) return "AX";
-    if (D2(n, y) < 1e-3) return "COR";
-    if (D2(n, x) < 1e-3) return "SAG";
+    // 0,02 rad = 1,15 grados, el umbral de slicePlaneName (2026-12-28, ZE102; era 1e-3). El mismo
+    // en csharp/I3DExplorer/Planes.cs
+    const double ANG = 0.02;
+    if (D2(n, z) < ANG) return "AX";
+    if (D2(n, y) < ANG) return "COR";
+    if (D2(n, x) < ANG) return "SAG";
     const double d[4] = { Nearest(n, CloudHLA), Nearest(n, CloudVLA), Nearest(n, CloudLVOT), Nearest(n, CloudSA) };
     static const char *names[4] = { "hla", "vla", "lvot", "sa" };
     return names[std::min_element(d, d + 4) - d];
 }
 
-void ToFloat(const uint8_t *p, i3d::Type t, size_t n, float *o)
+bool ToFloat(const uint8_t *p, i3d::Type t, size_t n, float *o)
 {
     for (size_t q = 0; q < n; q++)
     {
@@ -99,7 +102,8 @@ void ToFloat(const uint8_t *p, i3d::Type t, size_t n, float *o)
         switch (t)
         {
         case i3d::Type::int8: x = ((const int8_t *)p)[q]; break;
-        case i3d::Type::uint8: x = p[q]; break;
+        case i3d::Type::uint8:
+        case i3d::Type::logical: x = p[q]; break;       // bytes 0/1 (2026-12-28, ZC107: salia negro)
         case i3d::Type::int16: x = ((const int16_t *)p)[q]; break;
         case i3d::Type::uint16: x = ((const uint16_t *)p)[q]; break;
         case i3d::Type::int32: x = ((const int32_t *)p)[q]; break;
@@ -108,10 +112,11 @@ void ToFloat(const uint8_t *p, i3d::Type t, size_t n, float *o)
         case i3d::Type::uint64: x = (double)((const uint64_t *)p)[q]; break;
         case i3d::Type::single: x = ((const float *)p)[q]; break;
         case i3d::Type::double_: x = ((const double *)p)[q]; break;
-        default: break;
+        default: return false;                          // un tipo nuevo: sin imagen, no una imagen a cero
         }
         o[q] = std::isfinite(x) ? (float)x : 0.0f;
     }
+    return true;
 }
 
 void Percentiles(const float *v, size_t n, float &lo, float &hi)
@@ -130,7 +135,7 @@ void Percentiles(const float *v, size_t n, float &lo, float &hi)
 }
 
 static const int64_t MAX_THUMB = 64LL << 20;     // bytes de un thumbnail que se aceptan
-static const int64_t MAX_FRAME = 64LL << 20;     // y del primer instante, si no lo hay
+                                                 // y del primer instante, si no lo hay: MAX_FRAME (Shell.h)
 
 // el thumbnail del fichero (su primer frame), o el corte central del primer instante
 bool ImageOf(const i3d::File &f, Image &im)
@@ -163,15 +168,17 @@ bool ImageOf(const i3d::File &f, Image &im)
             }
         }
     }
-    // sin thumbnail: el corte central del primer instante, componente 1, si cabe
-    if (sh.size() < 2 || (int64_t)f.first_frame_bytes() > MAX_FRAME) return false;
+    // sin thumbnail: el corte central del primer instante, componente 1, si cabe; y si cabe
+    // cada bloque que lo corta, que se descomprime ENTERO (2026-12-28, ZC108: 506 MB para un
+    // instante de 2 MB en un bloque con los 250)
+    if (sh.size() < 2 || (int64_t)f.first_frame_bytes() > MAX_FRAME || f.first_frame_max_block() > (uint64_t)MAX_FRAME) return false;
     const int64_t ni = sh[0], nj = sh[1], nk = sh.size() > 2 ? sh[2] : 1;
     if (ni <= 0 || nj <= 0 || nk <= 0) return false;
     std::vector<uint8_t> raw(f.first_frame_bytes());
     f.read_first_frame(raw.data(), raw.size());
     const int64_t k = nk / 2;
     std::vector<float> v((size_t)(ni * nj));
-    ToFloat(raw.data() + (size_t)(ni * nj * k) * i3d::type_size(f.data_type()), f.data_type(), v.size(), v.data());
+    if (!ToFloat(raw.data() + (size_t)(ni * nj * k) * i3d::type_size(f.data_type()), f.data_type(), v.size(), v.data())) return false;
     float lo, hi;
     Percentiles(v.data(), v.size(), lo, hi);
     im.w = (int)ni; im.h = (int)nj; im.px.resize(v.size());

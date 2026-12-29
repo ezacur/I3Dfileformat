@@ -459,6 +459,18 @@ bool detail::json_valid( const std::string &s ){
   return json_value_( s , i , 0 ) && i == s.size();
 }
 std::string detail::quote( const std::string &s ){ return quote_( s ); }
+// el producto de las dimensiones (todas >= 1), sin desbordar: con sus bytes cabe en 64 bits con
+// signo y en size_t. Si no, el error id (2026-12-28, ZC114: 2 x 2 x 1 x (2^62+1) daba 4, y al
+// escribir se leia fuera de memoria)
+static uint64_t count_( const std::vector<int64_t> &dims , size_t es , const char *id , const std::string &what ){
+  const uint64_t lim = std::min<uint64_t>( (uint64_t)INT64_MAX , (uint64_t)SIZE_MAX ) / es;
+  uint64_t n = 1;
+  for( int64_t d : dims ){
+    if( (uint64_t)d > lim / n ) throw Error( id , what + " [" + dims_text( dims , " " ) + "] is more than 2^63 bytes: wrong dimensions" );
+    n *= (uint64_t)d;
+  }
+  return n;
+}
 static std::string tail_( const std::string &comment ){ return comment.empty() ? "" : "  # " + comment; }
 
 void Writer::set_grid( char axis , const double *v , size_t n ){
@@ -479,8 +491,8 @@ void Writer::set_transform( const double *A ){
 void Writer::set_data( const void *p , Type t , const std::vector<int64_t> &dims ){
   if( t == Type::none ) throw Error( "badData" , "data of a type that is not int8 .. uint64, single or double" );
   if( dims.empty() || dims.size() > 16 ) throw Error( "badData" , "data needs 1 to 16 dimensions" );
-  uint64_t n = 1;
-  for( int64_t d : dims ){ if( d < 1 ) throw Error( "badData" , "data is empty" );  n *= (uint64_t)d; }
+  for( int64_t d : dims ) if( d < 1 ) throw Error( "badData" , "data is empty" );
+  const uint64_t n = count_( dims , type_size( t ) , "badData" , "data" );
   if( !p ) throw Error( "badInput" , "NULL data" );
   // las dimensiones de componente que sobran: un 1 al final no es una dimension
   std::vector<int64_t> d = dims;
@@ -628,7 +640,7 @@ void Writer::set_thumbnail( const void *p , Type t , const std::string &tname , 
                   std::all_of( dims.begin() , dims.end() , []( int64_t d ){ return d > 0; } );
   if( !ok ) throw Error( "badInput" , "the thumbnail is uint8 grey {rows cols} or {rows cols 1 frames}, or RGB {rows cols 3 frames}, not " + tname + " [" + dims_text( dims , " " ) + "]" );
   if( !p ) throw Error( "badInput" , "NULL thumbnail data" );
-  uint64_t n = 1;  for( int64_t d : dims ) n *= (uint64_t)d;
+  const uint64_t n = count_( dims , 1 , "badInput" , "the thumbnail" );
   // uno solo: darlo otra vez lo reemplaza (y conserva sus comentarios)
   hasTh_ = true;  th_.dims = dims;
   // COMO MUCHO 50 FRAMES (2026-11-30, la auditoria DF126: en un cine la miniatura era el

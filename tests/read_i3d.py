@@ -444,6 +444,10 @@ def _resolve_dicom(p, variables, given, i3dpath, any_path=False):
     dd = variables['$DICOMDIR$'].replace('\\', '/')
     if '$DICOMDIR$' not in given and dd.startswith('//'):
         raise I3DError("outsidePath: the file's own $DICOMDIR$ %r is a network path or a device" % variables['$DICOMDIR$'])
+    # y la ruta ya SUSTITUIDA (2026-12-28, ZC106): con $DICOMDIR$ = "/", "$DICOMDIR$/servidor/x" es
+    # //servidor/x. /??/ es el prefijo NT (\\??\\UNC\\...)
+    if '$DICOMDIR$' not in given and _substitute(p, variables).replace('\\', '/').startswith(('//', '/??/')):
+        raise I3DError("outsidePath: with the file's own $DICOMDIR$ %r, <dicom %r> is a network path or a device" % (variables['$DICOMDIR$'], p))
     return _resolve(p, variables, i3dpath)
 
 def _resolve(p, variables, i3dpath):

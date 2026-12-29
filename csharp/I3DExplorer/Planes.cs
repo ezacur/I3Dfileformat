@@ -1,5 +1,6 @@
 // Planes.cs -- el nombre del plano de un stack, como slicePlaneName de DICOMstack.m: AX / COR / SAG
-// si su normal esta a menos de 1e-3 rad de un eje del paciente, y si no la vista cardiaca mas
+// si su normal esta a menos de 0,02 rad (1,15 grados) de un eje del paciente, el umbral de
+// DICOMstack (2026-12-28, ZE102; era 1e-3: a 0,1 y 1 grado salia sa / lvot), y si no la vista cardiaca mas
 // cercana (hla, vla, lvot, sa; PlaneClouds.cs). Y el color de cada nombre (arbol, navegador, leyenda).
 namespace I3DExplorer;
 
@@ -29,14 +30,16 @@ static class Planes
         _ => "unknown",
     };
 
+    const double ANG = 0.02;                       // rad; el mismo en preview/I3DShell.cpp
+
     /// <summary>El nombre del plano de normal n (LPS), como slicePlaneName.</summary>
     public static string Name(V3 n)
     {
         if (!(n.Norm > 0) || double.IsNaN(n.Norm)) return "unk";
         n = n.Unit;
-        if (D(n, new V3(0, 0, 1)) < 1e-3) return "AX";
-        if (D(n, new V3(0, 1, 0)) < 1e-3) return "COR";
-        if (D(n, new V3(1, 0, 0)) < 1e-3) return "SAG";
+        if (D(n, new V3(0, 0, 1)) < ANG) return "AX";
+        if (D(n, new V3(0, 1, 0)) < ANG) return "COR";
+        if (D(n, new V3(1, 0, 0)) < ANG) return "SAG";
         (string name, double[][] cloud)[] views = [("hla", PlaneClouds.CloudHLA), ("vla", PlaneClouds.CloudVLA), ("lvot", PlaneClouds.CloudLVOT), ("sa", PlaneClouds.CloudSA)];
         string best = "unk"; double bd = double.MaxValue;
         foreach (var (name, cloud) in views)

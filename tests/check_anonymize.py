@@ -193,6 +193,17 @@ if len(I3) >= 2:
     ex = os.path.join(W, 'ex')
     run('extract', lm, '--outdir', ex)
     if len(files_in(ex)) != 3: bad('extract, long name: %s' % files_in(ex))
+    # extract sobre lo que ya existe (2026-12-28, la auditoria ZC113): no escribe NADA, codigo 1;
+    # con --overwrite, si; un miembro pedido dos veces, una
+    first, second = [os.path.join(ex, f) for f in files_in(ex)[:2]]
+    good = open(first, 'rb').read()
+    open(first, 'wb').write(b'edited by hand');  os.remove(second)
+    rc, o = rc_of('extract', lm, '--outdir', ex)
+    if rc != 1 or 'already exists' not in o or open(first, 'rb').read() != b'edited by hand' or os.path.exists(second): bad('extract over an existing file: rc %d: %s %s' % (rc, o, files_in(ex)))
+    rc, o = rc_of('extract', lm, '--outdir', ex, '--overwrite')
+    if rc != 0 or open(first, 'rb').read() != good or len(files_in(ex)) != 3: bad('extract --overwrite: rc %d: %s %s' % (rc, o, files_in(ex)))
+    rc, o = rc_of('extract', lm, '2', '2', '--outdir', os.path.join(W, 'ex2'))
+    if rc != 0 or len(files_in(os.path.join(W, 'ex2'))) != 1: bad('extract 2 2: rc %d: %s' % (rc, o))
     shutil.rmtree(W, ignore_errors=True)
 
 print('check_anonymize: %d files, %d failures' % (len(FILES), fails))

@@ -6,7 +6,7 @@
 //   i3dtool append    F.mi3d A.i3d ...              al final de uno que ya existe
 //   i3dtool remove    F.mi3d N ... [--compact]      quitar miembros (quedan huecos)
 //   i3dtool compact   F.mi3d [--renumber]           sin bytes sueltos (y sin huecos)
-//   i3dtool extract   F.mi3d [N ...] [--outdir D]   los miembros, a .i3d sueltos
+//   i3dtool extract   F.mi3d [N ...] [--outdir D] [--overwrite]   los miembros, a .i3d sueltos
 //   i3dtool dump      F [--member N] [--no-hidden]  la cabecera en texto, con su parte oculta
 //   i3dtool verify    F ...                          leer TODO: datos, thumbnail, crc, headercrc
 //   i3dtool reseal    F ...                          rehacer la headercrc (tras editar a mano)
@@ -245,17 +245,25 @@ static std::string cut_( std::string s , size_t n ){
   return s;
 }
 static int extract_( const Args &a ){
-  Opts o = parse_( a , { "--outdir" } , { "--lazy-keep" } );
-  if( o.pos.empty() ) throw Usage( "extract F.mi3d [N ...] [--outdir D] [--lazy-keep]" );
+  Opts o = parse_( a , { "--outdir" } , { "--lazy-keep" , "--overwrite" } );
+  if( o.pos.empty() ) throw Usage( "extract F.mi3d [N ...] [--outdir D] [--overwrite] [--lazy-keep]" );
   const std::string f = o.pos[0];
   std::vector<int> ns;
-  for( size_t i = 1 ; i < o.pos.size() ; i++ ) ns.push_back( num_( o.pos[i] ) );
+  for( size_t i = 1 ; i < o.pos.size() ; i++ ){                                     // cada miembro, una vez
+    const int n = num_( o.pos[i] );
+    if( std::find( ns.begin() , ns.end() , n ) == ns.end() ) ns.push_back( n );
+  }
   i3d::Container C( f );
   if( ns.empty() ) for( int n = 1 ; n <= C.count() ; n++ ) if( C.present( n ) ) ns.push_back( n );
   const fs::path dir = o.val.count( "--outdir" ) ? P_( o.get( "--outdir" ) ) : P_( f ).parent_path();
-  std::error_code ec;  fs::create_directories( dir , ec );
   const auto T = i3d::mi3d::tags( C );
   const std::string stem = P_( f ).stem().u8string();
+  // los destinos y sus comprobaciones, de TODOS, antes de escribir nada: uno que ya existe es un
+  // error salvo --overwrite, como en anonymize --outdir (2026-12-28, ZC113: un segundo extract
+  // sustituia en silencio un .i3d ya editado)
+  struct Out { fs::path to;  int64_t base , size; };
+  std::vector<Out> W;
+  int clash = 0;
   for( int n : ns ){
     int64_t base = 0 , size = 0;
     C.window( n , base , size );                         // y su crc, si lo lleva
@@ -279,23 +287,20 @@ static int extract_( const Args &a ){
         err_( "i3dtool extract: warning: member " + std::to_string( n ) + " is Lazy with relative paths; they resolve from the new folder\n" );
       }
     }
-    // con el prefijo largo si hace falta (una ruta de mas de 260 no abria y salia 'truncated')
-    std::ifstream s( i3d::detail::fs_path( f ) , std::ios::binary );
-    std::ofstream w( i3d::detail::fs_path( U8_( to ) ) , std::ios::binary | std::ios::trunc );
-    if( !s ) throw Error( "cannotOpen" , "cannot read '" + f + "'" );
-    if( !w ) throw Error( "cannotOpen" , "cannot write '" + U8_( to ) + "'" );
-    s.seekg( base );
-    std::vector<char> buf( 1 << 24 );
-    for( int64_t left = size ; left > 0 ; ){
-      const int64_t k = std::min<int64_t>( left , (int64_t)buf.size() );
-      s.read( buf.data() , (std::streamsize)k );
-      if( s.gcount() != k ) throw Error( "truncated" , "'" + f + "' ends inside member " + std::to_string( n ) );
-      w.write( buf.data() , (std::streamsize)k );
-      left -= k;
-    }
-    w.close();
-    if( !w ) throw Error( "cannotOpen" , "cannot write '" + U8_( to ) + "' (disk full?)" );
-    out_( U8_( to ) + "\n" );
+    std::error_code ec;
+    if( !o.has( "--overwrite" ) && fs::exists( i3d::detail::fs_path( U8_( to ) ) , ec ) ){ clash++;  err_( "FAIL  '" + U8_( to ) + "' already exists (for member " + std::to_string( n ) + ")\n" ); }
+    W.push_back( { to , base , size } );
+  }
+  if( clash ){
+    err_( "i3dtool extract: nothing written: " + std::to_string( clash ) + " output name(s) already exist; remove them, choose another --outdir, or --overwrite\n" );
+    return 1;
+  }
+  std::error_code ec;  fs::create_directories( dir , ec );
+  for( const Out &w : W ){
+    // a un temporal y renombrado: un fallo a mitad no deja un fichero cortado (ZC113)
+    i3d::detail::Chunk c;  c.file = f;  c.off = w.base;  c.len = w.size;
+    i3d::detail::write_atomic( U8_( w.to ) , { c } );
+    out_( U8_( w.to ) + "\n" );
   }
   return 0;
 }
@@ -589,7 +594,8 @@ static void usage_(){
     "  i3dtool append    F.mi3d A.i3d [...] [--comment C]            at the end of an existing one (created if missing)\n"
     "  i3dtool remove    F.mi3d N [N ...] [--compact [--renumber]]   take members out (they become holes)\n"
     "  i3dtool compact   F.mi3d [--renumber]                         drop unreferenced bytes (and the holes)\n"
-    "  i3dtool extract   F.mi3d [N ...] [--outdir D] [--lazy-keep]   members to separate .i3d files\n"
+    "  i3dtool extract   F.mi3d [N ...] [--outdir D] [--overwrite] [--lazy-keep]   members to separate .i3d\n"
+    "                    files; writes nothing if one of them already exists, unless --overwrite\n"
     "  i3dtool dump      F [--member N] [--no-hidden]                the header as text, and its hidden part\n"
     "  i3dtool verify    F|DIR [...]                                 read everything: data, thumbnail, crc, headercrc\n"
     "  i3dtool reseal    F|DIR [...]                                 redo the headercrc of a header edited by hand\n"

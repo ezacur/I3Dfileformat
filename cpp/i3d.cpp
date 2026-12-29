@@ -768,6 +768,14 @@ std::string File::resolve_dicom_path( const std::string &p0 ) const {
   std::string dd = it->second;  for( auto &c : dd ) if( c == '\\' ) c = '/';
   if( !var_given_.count( DD ) && dd.size() >= 2 && dd[0] == '/' && dd[1] == '/' )
     throw out( "the file's own $DICOMDIR$ '" + it->second + "' is a network path or a device; to read it, give $DICOMDIR$ when opening" );
+  // y la ruta ya SUSTITUIDA, no solo $DICOMDIR$ (2026-12-28, ZC106): con $DICOMDIR$ = "/",
+  // "$DICOMDIR$/servidor/recurso/x.dcm" es //servidor/recurso/x.dcm. Antes de juntarla con la
+  // carpeta del .i3d, que si puede estar en la red. /??/ es el prefijo NT (\??\UNC\...)
+  if( !var_given_.count( DD ) ){
+    std::string r = substitute_( p0 , "path" );  for( auto &c : r ) if( c == '\\' ) c = '/';
+    if( r.compare( 0 , 2 , "//" ) == 0 || r.compare( 0 , 4 , "/??/" ) == 0 )
+      throw out( "with the file's own $DICOMDIR$ '" + it->second + "' it is a network path or a device; to read it, give $DICOMDIR$ when opening" );
+  }
   return resolve_path( p0 );
 }
 
@@ -1324,6 +1332,11 @@ std::vector<uint8_t> File::decode_( const Descriptor &d , size_t expected ) cons
       }
       lodepng::State st;
       st.info_raw.colortype = ct;  st.info_raw.bitdepth = 8;
+      // el IDAT no se infla mas alla de lo que ocupa la imagen (2026-12-28, ZC108: 298 kB que
+      // inflaban a 300 MB para una de 8x8): sus filas, cada una con su byte de filtro, y con
+      // Adam7 menos de 2 filas por fila. Y los textos de la PNG, que no se usan, ni se leen
+      st.decoder.zlibsettings.max_output_size = expected + 2 * (size_t)r + 16;
+      st.decoder.read_text_chunks = 0;
       std::vector<unsigned char> img;  unsigned w = 0 , h = 0;
       unsigned e = lodepng::decode( img , w , h , st , buf.data() , buf.size() );
       if( e ) throw Error( "badBlock" , std::string( "PNG: " ) + lodepng_error_text( e ) + " in " + d.text );
@@ -1791,11 +1804,21 @@ void File::read_first_frame( void *out , size_t nbytes ) const {
   read_box_( W , out , nbytes );
 }
 
+uint64_t File::first_frame_max_block() const {
+  uint64_t m = 0;
+  for( const auto &b : blocks_ ){
+    if( b.box[3].lo > 0 || b.desc.encoding == "missing" ) continue;       // no corta t = 1, o no se lee
+    uint64_t n = type_size( b.desc.type );
+    for( const auto &x : b.box ) n *= (uint64_t)( x.hi - x.lo );
+    m = std::max( m , n );
+  }
+  return m;
+}
+
 // ====================================================================== .mi3d
 // SPEC 14: 'MI3D', i3d(n) = <i3d @a:b> | <missing>, header = <hidden ...>,
 // info.* (un resumen: no se interpreta) y nada mas que cuente. Cada miembro es
 // un .i3d completo que se lee por su ventana del fichero
-static const int MAX_MEMBERS = 100000;
 
 Container::Container( const std::string &path ) : Container( nullptr , path ){}
 

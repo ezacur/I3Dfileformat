@@ -179,9 +179,10 @@ static bool rhs_ok_( const std::string &v , bool var , std::string &why ){
     if( v[i] == ' ' || v[i] == '\t' ){ i++;  continue; }
     size_t j = i;  while( j < v.size() && v[j] != ' ' && v[j] != '\t' ) j++;
     const std::string t = v.substr( i , j - i );
-    char *end = nullptr;
-    const double x = std::strtod( t.c_str() , &end );
-    if( end != t.c_str() + t.size() || !std::isfinite( x ) ){ why = "'" + t + "' is not a number (a text goes between \" \")";  return false; }
+    // con la funcion del LECTOR (2026-12-28, ZC112 / ZD107): strtod admitia 0x10, que se lee como
+    // texto, y se rechazaban nan, inf y -inf, que un info.* si admite (SPEC 7, DF120)
+    try { File::parse_numbers( t , "set" , 0 ); }
+    catch( const Error & ){ why = "'" + t + "' is not a number (a text goes between \" \")";  return false; }
     i = j;
   }
   return true;

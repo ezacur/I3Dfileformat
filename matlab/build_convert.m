@@ -109,7 +109,9 @@ function exe = build_convert( src , out , varargin )
   % los logs de mcc: sin nada mas que su linea de titulos. Salvo lo de OK: simbolos que mcc
   % no puede desplegar en ramas que convert_to_MI3D nunca toma (2026-11-27: la 'sym' de
   % generateStencil, solo con su METHOD 'sym' y tras un which('sym'))
-  OK = { 'generateStencil.m' , 'sym' };
+  % (2026-12-29, ZE101: la 'vpa' de @xdouble\subsref.m, solo en X.str, que nadie de aqui pide, y dentro de un try que
+  % da xdouble:noSymbolic. Un xdouble solo lo hace NumericalDiff con su METHOD 'xd')
+  OK = { 'generateStencil.m' , 'sym' ; '@xdouble\subsref.m' , 'vpa' };
   for L = { 'unresolvedSymbols.txt' , 'mccExcludedFiles.log' }
     f = fullfile( tmp , L{1} );
     if ~isfile( f ), continue; end

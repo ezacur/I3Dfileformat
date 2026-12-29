@@ -13,6 +13,9 @@
 #   que reescribe una cabecera (DF104)
 #   (2026-12-02, ronda 5) el renombrado final sustituye un destino que otro handle tiene abierto
 #   compartiendo el borrado (la reserva de convert_to_MI3D: MI110), y no deja nada en la carpeta actual
+#   (2026-12-28, la auditoria 2026-12-24) el .lock lo cogen write, anonymize, edit y reorder (ZC101);
+#   como mucho 100 000 miembros (ZC109); los numeros de un 'set', los del lector (ZC112); set_data y
+#   set_thumbnail con unas dimensiones que desbordan (ZC114); una PNG que infla de mas (ZC108)
 #
 #   python check_edit.py            (con numpy e imagecodecs, para read_i3d)
 import os, sys, tempfile, shutil, ctypes as C
@@ -37,6 +40,9 @@ sig(M, 'mi3d_edit', I, [S, S, I, S, S]);  sig(M, 'mi3d_edit_preview', I, [S, I, 
 sig(M, 'mi3d_reorder', I, [S, S, I, C.POINTER(I), S]);  sig(M, 'mi3d_extract', I, [S, I, S])
 sig(M, 'mi3d_relabel', I, [S, I, S, S, S]);  sig(M, 'mi3d_last_error', S, [P]);  sig(M, 'mi3d_last_error_id', S, [P])
 sig(M, 'mi3d_remove', I, [S, I, C.POINTER(I), S])
+sig(M, 'mi3d_append', I, [S, I, C.POINTER(S), C.POINTER(S), I64, S, I, C.POINTER(I)]);  sig(M, 'mi3d_anonymize', I, [S, S, S, S])
+sig(L, 'i3d_wlast_error_id', S, [P]);  sig(L, 'i3d_set_thumbnail', I, [P, P, S, I, C.POINTER(I64)])
+sig(L, 'i3d_open', P, [S]);  sig(L, 'i3d_close', None, [P]);  sig(L, 'i3d_thumbnail_read', I, [P, P, C.c_size_t])
 
 b = lambda s: None if s is None else s.encode('utf-8')
 fails = []
@@ -377,6 +383,96 @@ try:
             ok('a path longer than 260: written, and written again over itself', r1 == 0 and r2 == 0 and os.listdir(dl) == ['x' * 20 + '.i3d'], (r1, e1, r2, e2, len(fl)))
         finally:
             os.chdir(cwd0)
+
+    # ---------------------------------------------------------------- la auditoria 2026-12-24
+    print('-- the numbers of a set are those of the reader (ZC112 / ZD107)')
+    make_i3d(T('n6.i3d'), 1, 'nums', 8.0)
+    for v, good in (('0x10', False), ('1e999', False), ('1_0', False), ('infinity1', False), ('nan', True), ('inf', True), ('-inf', True), ('1 nan -2.5', True)):
+        rc = L.i3d_edit(b(T('n6.i3d')), b(T('n6o.i3d')), b('set info.V = ' + v))
+        if good:
+            g6 = np.atleast_1d(np.asarray(read_i3d(T('n6o.i3d'))['info']['V'], dtype=float)) if rc == 0 else None
+            ok('set info.V = %s: written, read back' % v, rc == 0 and np.array_equal(g6, np.array([float(x) for x in v.split()]), equal_nan=True), (rc, err(L, 'i3d'), g6))
+        else:
+            ok('set info.V = %s: badScript' % v, rc != 0 and err(L, 'i3d')[1] == 'badScript', (rc, err(L, 'i3d')))
+
+    print('-- dimensions whose product overflows (ZC114), without reading a byte')
+    a6 = np.zeros(4, np.uint8)
+    for name, f, dims, ident in (('set_data', L.i3d_set_data, (2, 2, 1, 1, 2**62 + 1), b'badData'), ('set_data', L.i3d_set_data, (2**32, 2**32, 1), b'badData'),
+                                 ('set_thumbnail', L.i3d_set_thumbnail, (2**32, 2**32), b'badInput'), ('set_thumbnail', L.i3d_set_thumbnail, (2, 2, 1, 2**62 + 1), b'badInput')):
+        w = L.i3d_new();  rc = f(w, a6.ctypes.data, b'uint8', len(dims), (I64 * len(dims))(*dims))
+        ok('%s %s: %s' % (name, dims, ident.decode()), rc != 0 and L.i3d_wlast_error_id(w) == ident, (rc, L.i3d_wlast_error(w)))
+        L.i3d_free(w)
+
+    print('-- a PNG that inflates far beyond its image (ZC108)')
+    import struct, zlib
+    def png6(idat):
+        ch = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
+        return b'\x89PNG\r\n\x1a\n' + ch(b'IHDR', struct.pack('>IIBBBBB', 8, 8, 8, 0, 0, 0, 0)) + ch(b'IDAT', zlib.compress(idat, 9)) + ch(b'IEND', b'')
+    row6 = b''.join(b'\0' + bytes(range(8 * y, 8 * y + 8)) for y in range(8))
+    for name, idat, good in (('its own size', row6, True), ('50 MB', row6 + bytes(50 * 1000 * 1000), False)):
+        png = png6(idat)
+        open(T('p6.i3d'), 'wb').write(b'I3D01\nX = 0.0 1.0\nY = 0.0\nZ = 0.0\nT = 0.0\ndata = <raw uint8 @0:1>\nthumbnail = <png uint8 {8 8} @2:%d>\n---\n' % (1 + len(png)) + b'\1\2' + png)
+        h = L.i3d_open(b(T('p6.i3d')));  t6 = np.zeros((8, 8), np.uint8, order='F')
+        rc = L.i3d_thumbnail_read(h, t6.ctypes.data, t6.nbytes) if h else -9
+        ok('an 8x8 PNG whose IDAT inflates to %s: %s' % (name, 'read' if good else 'refused'), (rc == 0 and np.array_equal(t6, np.arange(64).reshape(8, 8))) if good else rc not in (0, -9), (rc, h))
+        if h: L.i3d_close(h)
+
+    print('-- at most 100 000 members (ZC109)')
+    make_i3d(T('m7.i3d'), 1, 'one', 8.0)
+    def arr(names): return (S * len(names))(*[b(x) for x in names])
+    f7 = arr([T('m7.i3d')] * 100000)
+    assert M.mi3d_write_files(b(T('c7.mi3d')), 1, f7, None, 0, None, 0) == 0
+    r7 = raw(T('c7.mi3d'));  first = I(0)
+    rc = M.mi3d_append(b(T('c7.mi3d')), 100000, f7, None, 0, None, 0, C.byref(first))
+    ok('append up to 100 001: badInput, the container as it was', rc != 0 and err(M, 'mi3d')[1] == 'badInput' and raw(T('c7.mi3d')) == r7, (rc, err(M, 'mi3d')))
+    f8 = arr([T('m7.i3d')] * 100001)
+    rc = M.mi3d_write_files(b(T('c8.mi3d')), 100001, f8, None, 0, None, 0)
+    ok('write 100 001: badInput, nothing written', rc != 0 and err(M, 'mi3d')[1] == 'badInput' and not os.path.exists(T('c8.mi3d')), (rc, err(M, 'mi3d')))
+
+    if os.name == 'nt':
+        print('-- the .lock (ZC101)')
+        import threading, time
+        def lock(path):                            # como otro proceso: sin compartir, se borra al cerrar
+            h = k32.CreateFileW(path + '.lock', 0xC0000000, 0, None, 4, 0x04000100, None)
+            assert h not in (None, WT.HANDLE(-1).value), C.get_last_error()
+            return h
+        os.makedirs(T('lk'));  A8, B8, X8 = (os.path.join(T('lk'), n) for n in ('a.mi3d', 'b.mi3d', 'x.mi3d'))
+        two = arr([T('m7.i3d')] * 2);  one = arr([T('m7.i3d')])
+        for p8 in (A8, B8): assert M.mi3d_write_files(b(p8), 2, two, None, 0, None, 0) == 0
+        def in_time(fn, secs=20):                  # (rc, segundos, error) de fn en otro hilo; None: no ha acabado
+            res = []
+            def go(): t0 = time.time();  rc = fn();  res.append((rc, time.time() - t0, err(M, 'mi3d')))
+            th = threading.Thread(target=go, daemon=True);  th.start();  return res, th
+        o21 = (I * 2)(2, 1)
+        OPS = (('write',     lambda s, d: M.mi3d_write_files(b(d), 1, one, None, 0, None, 0)),
+               ('append',    lambda s, d: M.mi3d_append(b(d), 1, one, None, 0, None, 0, C.byref(I(0)))),
+               ('anonymize', lambda s, d: M.mi3d_anonymize(b(s), b(d), b'hidden *', None)),
+               ('edit',      lambda s, d: M.mi3d_edit(b(s), b(d), 1, b'set info.K = 1.0', None)),
+               ('reorder',   lambda s, d: M.mi3d_reorder(b(s), b(d), 2, o21, None)))
+        for name, fn in OPS:
+            for what, s8, d8, held in (('dst', A8, B8, B8), ('src', A8, B8, A8), ('in place', B8, B8, B8)):
+                if name in ('write', 'append') and what != 'dst': continue
+                assert M.mi3d_write_files(b(B8), 2, two, None, 0, None, 0) == 0
+                h = lock(held);  was = raw(B8)
+                res, th = in_time(lambda: fn(s8, d8));  th.join(0.6)
+                waited = not res and raw(B8) == was
+                k32.CloseHandle(h);  th.join(20)
+                ok('%s waits for the lock of %s, and then writes' % (name, what), waited and res and res[0][0] == 0 and raw(B8) != was, (waited, res))
+        # el mismo fichero escrito de otra forma: un solo lock, no se espera a si mismo
+        res, th = in_time(lambda: M.mi3d_edit(b(A8), b(os.path.join(T('lk'), '.', 'A.MI3D')), 1, b'set info.K = 2.0', None));  th.join(10)
+        ok('src and dst the same file, spelled differently: no wait for itself', res and res[0][0] == 0 and res[0][1] < 5, res)
+        # de A a B y de B a A a la vez: el mismo orden de los dos locks
+        def many(s8, d8): return lambda: max(M.mi3d_edit(b(s8), b(d8), 1, b'set info.K = 3.0', None) for _ in range(15))
+        r1, t1 = in_time(many(A8, B8));  r2, t2 = in_time(many(B8, A8));  t1.join(25);  t2.join(25)
+        ok('A to B and B to A at once: no deadlock', r1 and r2 and r1[0][0] == 0 and r2[0][0] == 0, (r1, r2))
+        # sin poder crear el .lock (hay una carpeta con ese nombre): de src se lee igual; dst, cannotOpen
+        os.makedirs(A8 + '.lock')
+        rc = M.mi3d_edit(b(A8), b(X8), 1, b'set info.K = 4.0', None)
+        ok('no lock can be made for src: read all the same', rc == 0 and os.path.isfile(X8), (rc, err(M, 'mi3d')))
+        was = raw(A8);  rc = M.mi3d_edit(b(A8), b(A8), 1, b'set info.K = 5.0', None)
+        ok('no lock can be made for dst: cannotOpen, the file as it was', rc != 0 and err(M, 'mi3d')[1] == 'cannotOpen' and raw(A8) == was, (rc, err(M, 'mi3d')))
+        os.rmdir(A8 + '.lock')
+        ok('no .lock, nor temporary, left', sorted(os.listdir(T('lk'))) == ['a.mi3d', 'b.mi3d', 'x.mi3d'], os.listdir(T('lk')))
 finally:
     shutil.rmtree(TMP, ignore_errors=True)
 

@@ -149,7 +149,8 @@ i3dtool pack      OUT.mi3d A.i3d [B.i3d ...]         several .i3d into a new .mi
 i3dtool append    F.mi3d A.i3d [...]                  at the end of an existing one, in place when the header fits its reserve
 i3dtool remove    F.mi3d N [N ...] [--compact]        take members out (they become holes; --compact drops their bytes)
 i3dtool compact   F.mi3d [--renumber]                 drop unreferenced bytes (and, with --renumber, the holes)
-i3dtool extract   F.mi3d [N ...] [--outdir D]         members to separate .i3d (byte for byte the member)
+i3dtool extract   F.mi3d [N ...] [--outdir D] [--overwrite]   members to separate .i3d (byte for byte the member);
+                                                      nothing is written if one already exists, unless --overwrite
 i3dtool dump      F [--member N] [--no-hidden]        the header as text, and its hidden part (of a .mi3d: the container and every member)
 i3dtool verify    F|DIR [...]                         read everything: data, thumbnail, every crc, the headercrc
 i3dtool reseal    F|DIR [...]                         redo the headercrc of a header edited by hand (only the header is rewritten)
@@ -205,7 +206,7 @@ write_MI3D( { R1 , R2 } , 'estudio.mi3d' , 'Registration' , struct( 'target' , '
 [ Rs , tags , registration ] = read_MI3D( 'estudio.mi3d' );   % the container's, [] without it
 
 % a whole folder of DICOM
-[ files , failed , report ] = convert_to_MI3D( 'D:\DICOMS\patient' , 'E:\out' , 't01' , 'DropRepeated' , 'Exclude' , { 'tmp' } );
+[ files , failed , report ] = convert_to_MI3D( 'D:\DICOMS\estudio' , 'E:\out' , 't01' , 'DropRepeated' , 'Exclude' , { 'tmp' } );
 ```
 
 After changing the C++, `buildI3Dlibrary` unloads the libraries, rebuilds them and puts the new ones in `matlab/`.
@@ -298,7 +299,7 @@ A `.mi3d` from memory has the same calls with `mi3d_` and an `mi3d_add_stack( m 
 
 - **The table** (left): **patient › study › stack** in one table that folds, closed at the patient level when it opens (▸ or a double click opens a row; ← → too). The columns are patient / study / stack, sex, age, date, study description, modality, plane and size (I×J×K×T), stacks, images (slices × instants) and bytes; a patient row adds up its studies. A click on a column sorts by it, at every level (the stacks keep their order in the file unless the column is the plane, the description or the images). It is **compact**: a branch with a single child is one row, with nothing to fold in between: a patient with one study is `Patient  ›  Study.mi3d`, a study with one stack is `Study.mi3d  ›  1: tag`. A click on a stack shows it; on a study, its first stack. It fills in the background as the files are read. The patient is the `Person` at the start of the file name (`convert_to_MI3D` names them `<Person>.<Study>.mi3d`), nothing read from inside; each stack has the colour of its **plane**.
 - **Unused** (under the table, with the same columns): what gets in the way. The middle button, Delete or right-click › *Move to unused* moves a stack, a whole study or a whole patient there, and back. What is there is not drawn in the navigator, but its image, info and thumbnail work. It is not saved.
-- **Planes**: `AX` `COR` `SAG` when the normal is within 1e-3 rad of an axis of the patient, otherwise the nearest cardiac view `sa` `hla` `vla` `lvot`, as `slicePlaneName` of DICOMstack (from the transform; on a corpus of 670 real studies it agrees with the `info.PlaneName` written by DICOMstack in 669 of 670 stacks). Each has its colour in the table, the navigator, the reference lines and the legend.
+- **Planes**: `AX` `COR` `SAG` when the normal is within 0.02 rad (1.15°) of an axis of the patient, otherwise the nearest cardiac view `sa` `hla` `vla` `lvot`, as `slicePlaneName` of DICOMstack (from the transform; on a corpus of 670 real studies it agrees with the `info.PlaneName` written by DICOMstack in 669 of 670 stacks). Each has its colour in the table, the navigator, the reference lines and the legend.
 - **Image**: the slice k at instant t; wheel or ↑↓ for the slice, ←→ for the time, Space or ▶ to play a cine, the mouse as in DICOM viewers: **left-drag window/level** (← → width, ↑ ↓ level), **middle-drag pan**, **right-drag zoom** (up zooms in, around the point pressed; also Ctrl+wheel), double click to start again.
 - **Window / level**: the bar over the image: W and L (type and Enter), presets (auto 2nd–98th percentile, full range, the `WindowCenter` / `WindowWidth` of the info, CT soft tissue, mediastinum, lung, bone, brain, abdomen), *Invert*, and *Keep* (the window stays when another stack is chosen). Left-drag changes it too.
 - **Navigator**: the BOX of every stack of the file in patient space (LPS, mm), in the colour of its plane; the chosen one thick, with its slice drawn on its plane; the one under the mouse in black; the legend of the planes. A **mannequin** turns with the view (L and R at its hands): a click on a side of it looks from that side (its face: from the front; its head: from above). Drag to turn, wheel to zoom, Shift-drag to move, double click to start again, click a box to choose that stack; *View > Look from* too.

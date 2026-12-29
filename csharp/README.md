@@ -94,6 +94,7 @@ sigue siendo `I3D`.
 matlab -batch "cd tests; check_roundtrip('C:\tmp\rt')"          % la bateria, en C:\tmp\rt
 python tests\make_cs_refs.py C:\tmp\rt C:\tmp\csref C:\tmp\csspecial
 dotnet run --project I3D.Tests -c Release --no-build -- C:\tmp\csref C:\tmp\csspecial
+dotnet run --project I3D.Tests -c Release --no-build -- --editor   % el MI3DEditor y los nombres de plano
 ```
 
 `tests/make_cs_refs.py` (en el entorno `i3d` de `tests/environment.yml`) lee cada

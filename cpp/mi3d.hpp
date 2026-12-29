@@ -19,6 +19,10 @@
 namespace i3d {
 namespace mi3d {
 
+// Lo que escribe un contenedor coge <f>.lock (SPEC 14.4) mientras dura: write, append, remove,
+// compact, relabel, reseal, y anonymize, edit y reorder el de dst y el de src (2026-12-28,
+// ZC101). Otro que lo tenga: se espera hasta 30 s, y si no, 'busy'
+
 // uno nuevo (o encima del que haya), todo o nada
 void write( const std::string &f , const std::vector<std::string> &files , const std::vector<std::string> *tags ,
             int64_t reserve , const std::string &comment , bool lazykeep );

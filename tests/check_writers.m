@@ -34,6 +34,10 @@ function check_writers( outdir )
 %       (SeriesNumber, TriggerTime, RescaleSlope / RescaleIntercept) se escribe 'nan' y vuelve NaN
 %       (enteros sin '.0'); una de texto sigue con ""; un cell de un fichero de antes ("" en los
 %       huecos de una lista de numeros) se reescribe con 'nan'
+%   R9  (2026-12-28, la auditoria ZD102) los campos de R.INFO.series y R.INFO.planes que no son los
+%       nueve conocidos: por plano (numeros con NaN, textos) y cualquier otra cosa, vuelven; con un
+%       solo plano tambien; lo que no se puede escribir, a LOST; planes que no es un struct, a LOST.
+%       Y write_I3D no usa reorderstructure, que era de mTools (ZD109)
 %   R7  (2026-12-01, la auditoria DF104) R.registration (target y transformation) vuelve igual;
 %       sin ella, R.registration no esta; mal dada, write_I3D:registration. Y en un .mi3d: el
 %       del contenedor ('Registration' de write_MI3D, tercer resultado de read_MI3D) y el de
@@ -124,6 +128,30 @@ function check_writers( outdir )
   chk( islogical( Q2.data ) && isequal( Q2.data , R2.data ) , 'R2: logical data (DF112)' , 'class %s' , class( Q2.data ) );
   want = unique( round( linspace( 1 , 60 , 50 ) ) );
   chk( isequal( size( Q2.thumbnail , 4 ) , 50 ) && isequal( squeeze( Q2.thumbnail( 1 , 1 , 1 , : ) ).' , uint8( want ) ) , 'R2: a 60-frame thumbnail keeps 50 (DF126)' , 'frames %d' , size( Q2.thumbnail , 4 ) );
+
+  % ---- R9: los demas campos de series y planes (ZD102)
+  R9 = R;  R9.INFO = struct( 'PlaneName' , 'AX' );
+  R9.INFO.series = struct( 'SeriesNumber' , repmat( 7 , nK , nT ) , 'EchoNumbers' , [ 1 1 1 ; 2 2 NaN ].' , 'Operator' , { { 'a' , 'b' , '' ; 'c $1' , 'd' , 'e' }.' } , 'Note' , 'one text' );
+  R9.INFO.planes = struct( 'TriggerTime' , [ 0 0 0 ; 30 30 30 ].' , 'Score' , [ 0.5 1.5 2.5 ; 3 4 NaN ].' , 'Good' , logical( [ 1 0 1 ; 0 1 1 ].' ) , ...
+                           'Table' , magic( 4 ) , 'Extra' , struct( 'a' , 1 , 'b' , 'x' ) , 'Lines' , { { sprintf( 'l1\nl2' ) , 'y' , 'z' ; 'u' , 'v' , 'w' }.' } , 'When' , datetime( 2020 , 1 , 1 ) );
+  f9 = fullfile( dn , 'r9.i3d' );
+  [ ~ , ~ , lost ] = evalc( 'write_I3D( R9 , f9 )' );
+  Q9 = read_I3D( f9 );
+  for g = { 'series' , 'planes' }
+    for k = setdiff( fieldnames( R9.INFO.( g{1} ) ).' , { 'When' } )
+      chk( isfield( Q9.INFO.( g{1} ) , k{1} ) && isequaln( Q9.INFO.( g{1} ).( k{1} ) , R9.INFO.( g{1} ).( k{1} ) ) && isa( Q9.INFO.( g{1} ).( k{1} ) , class( R9.INFO.( g{1} ).( k{1} ) ) ) , [ 'R9: ' g{1} '.' k{1} ' comes back (ZD102)' ] , '' );
+    end
+  end
+  chk( numel( lost ) == 1 && contains( lost{1} , 'planes.When' ) , 'R9: what cannot be written (a datetime) is in LOST' , '%s' , strjoin( lost , ' | ' ) );
+  R9.data = R9.data( : , : , 1 , 1 );  R9.Z = R9.Z(1);  R9.T = R9.T(1);  if isfield( R9 , 'thumbnail' ), R9 = rmfield( R9 , 'thumbnail' ); end
+  R9.INFO.series = struct( 'Operator' , { { 'a' } } , 'Count' , 3 );  R9.INFO.planes = struct( 'Table' , magic( 4 ) , 'Note' , 'one text' );
+  [ ~ , ~ , lost ] = evalc( 'write_I3D( R9 , f9 )' );  Q9 = read_I3D( f9 );
+  chk( isempty( lost ) && isequal( Q9.INFO.series.Operator , { 'a' } ) && isequal( Q9.INFO.series.Count , 3 ) && isequal( Q9.INFO.planes.Table , magic( 4 ) ) && isequal( Q9.INFO.planes.Note , 'one text' ) , 'R9: with a single plane too' , '%s' , strjoin( lost , ' | ' ) );
+  R9.INFO.planes = [ 1 2 3 ];
+  [ ~ , ~ , lost ] = evalc( 'write_I3D( R9 , f9 )' );  Q9 = read_I3D( f9 );
+  chk( numel( lost ) == 1 && contains( lost{1} , 'info.planes' ) && isequal( Q9.data , R9.data ) , 'R9: planes that is not a struct: in LOST, the rest written' , '%s' , strjoin( lost , ' | ' ) );
+  src = regexprep( fileread( which( 'write_I3D' ) ) , '%[^\n]*' , '' );
+  chk( ~contains( src , 'reorderstructure' ) , 'R9: write_I3D does not call reorderstructure of mTools (ZD109)' , '' );
 
   % ---- R3: enteros y reales segun el VR (MI122)
   R3 = R;  R3.INFO = struct( 'PlaneName' , 'AX' , 'SeriesNumber' , 7 , 'Rows' , uint16( 6 ) , 'SliceThickness' , 8 , 'PixelSpacing' , [ 0.5 0.5 ] , 'xMine' , 3 );

@@ -117,7 +117,7 @@ function R = read_I3D( fname , varargin )
   R.INFO = struct();
   for i = 0:calli3d( 'info_count' )-1
     key = calli3d( 'info_key'    , i );
-    n   = calli3d( 'info_length' , i );
+    n   = calli3d( 'info_length' , i );  rows = true;
     switch calli3d( 'info_type' , i )
       case 'numbers', [ rc , ~ , v ] = calli3d( 'info_numbers' , i , zeros( 1 , n ) , n );  chk( rc );
       case 'text',    v = arrayfun( @( j ) calli3d( 'info_text' , i , j ) , 0:n-1 , 'un' , 0 );  if n == 1, v = v{1}; end
@@ -125,11 +125,12 @@ function R = read_I3D( fname , varargin )
                       if startsWith( v , '{"vr":"' )                  % JSON de DICOM (SPEC 7.1): la variable de dicominfo
                         try, v = dcmjsondecode( v ); catch E, warning( 'read_I3D:json' , 'info.%s left as text: %s' , key , E.message ); end
                       elseif startsWith( v , '{"matlab":"' )          % un valor de MATLAB con su clase y su forma (write_I3D, MI106)
-                        try, v = mdec_( jsondecode( v ) ); catch E, warning( 'read_I3D:json' , 'info.%s left as text: %s' , key , E.message ); end
+                        try, v = mdec_( jsondecode( v ) );  rows = false; catch E, warning( 'read_I3D:json' , 'info.%s left as text: %s' , key , E.message ); end
                       end
       case 'error',   warning( 'read_I3D:info' , 'info.%s not read: %s' , key , calli3d( 'last_error' ) );  continue;
     end
-    if startsWith( key , { 'planes.' , 'series.' } ) && n == nK*nT              % una fila por plano, k la mas rapida
+    % (un valor en JSON es uno, no una fila, aunque haya un solo plano: 2026-12-28, ZD102)
+    if startsWith( key , { 'planes.' , 'series.' } ) && n == nK*nT && rows      % una fila por plano, k la mas rapida
       if ischar( v ), v = { v }; end                                           % tambien si hay un solo plano
       v = reshape( v , nK , nT );
     end

@@ -1,7 +1,7 @@
 %%
 cd( 'C:\repos\I3Dfileformat\exampleDICOMS' )
 addpath( 'C:\Dropbox\mTools' );  mTools_SETUP;                    % I3D, parseargs...
-addpath( 'C:\Dropbox\mTools\libraries\scratch\DICOM' );           % DICOMstackCollect
+addpath( 'C:\repos\DICOMstack' );  DICOMstack_path();             % DICOMstackCollect
 addpath( 'C:\repos\I3Dfileformat\matlab' );                       % write_I3D
 
 %%

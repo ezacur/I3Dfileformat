@@ -335,6 +335,7 @@ private:
     // un stack: su geometria, su info y, en otro hilo, su data
     void Open(std::shared_ptr<const i3d::File> f, int n, const std::string &tag)
     {
+        error.clear();
         if (dj) dj->cancel = true;
         dj.reset();
         playing = false; KillTimer(wnd, TIMER_CINE);
@@ -374,16 +375,17 @@ private:
                     std::vector<uint8_t> raw(f->data_bytes());
                     f->read_data(raw.data(), raw.size());
                     std::vector<float> v(raw.size() / es);
-                    ToFloat(raw.data(), f->data_type(), v.size(), v.data());
+                    if (!ToFloat(raw.data(), f->data_type(), v.size(), v.data())) throw i3d::Error("badType", "cannot show data of this type");
                     std::lock_guard<std::mutex> g(job->m);
                     job->data = std::move(v); job->nt = f->data_shape().size() > 3 ? f->data_shape()[3] : 1;
                 }
-                else if ((int64_t)(f->first_frame_bytes() / es) <= MAX_VOXELS)
+                // el primer instante solo, si sus bloques caben: se descomprimen enteros (2026-12-28, ZC108)
+                else if ((int64_t)(f->first_frame_bytes() / es) <= MAX_VOXELS && f->first_frame_max_block() <= std::max<uint64_t>(MAX_FRAME, f->first_frame_bytes()))
                 {
                     std::vector<uint8_t> raw(f->first_frame_bytes());
                     f->read_first_frame(raw.data(), raw.size());
                     std::vector<float> v(raw.size() / es);
-                    ToFloat(raw.data(), f->data_type(), v.size(), v.data());
+                    if (!ToFloat(raw.data(), f->data_type(), v.size(), v.data())) throw i3d::Error("badType", "cannot show data of this type");
                     std::lock_guard<std::mutex> g(job->m);
                     job->data = std::move(v); job->nt = 1;
                 }
@@ -502,6 +504,14 @@ private:
         rcBack = rcImage = rcInfo = rcHidden = rcK = rcT = rcPlay = rcArea = {};
         if (!error.empty())
         {
+            // el error de un miembro: el boton de volver sigue ahi (2026-12-28, ZC110: no habia
+            // forma de ver los demas), y las casillas del mosaico, que no se ven, no se pinchan
+            tileRects.clear();
+            if (C && tj)
+            {
+                rcBack = { S(6), S(4), S(80), H - S(4) };
+                Button(dc, rcBack, L"\x25C0 stacks", false);
+            }
             RECT r = { S(10), H, all.right - S(10), all.bottom };
             Text(dc, L"Cannot preview this file:\n" + W(error), r, RGB(240, 170, 90), DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
             return;
@@ -702,7 +712,8 @@ private:
 
     void ToMosaic()
     {
-        if (!C) return;
+        if (!C || !tj) return;
+        error.clear();
         Play(false);
         if (dj) dj->cancel = true;
         dj.reset(); F.reset();

@@ -57,7 +57,9 @@ public sealed class MainForm : Form
         var page = new ToolStripMenuItem("&Page");
         page.DropDownItems.Add(Item("&Insert pages (.i3d / .mi3d)…", Keys.Control | Keys.I, InsertDialog));
         page.DropDownItems.Add(Item("&Extract page to .i3d…", Keys.Control | Keys.E, ExtractDialog));
-        page.DropDownItems.Add(Item("&Delete pages", Keys.Delete, DeletePages));
+        // Supr, solo con la lista de paginas enfocada (2026-12-28, ZD113: como atajo del menu, en la
+        // nota o en una celda no borraba el caracter)
+        page.DropDownItems.Add(new ToolStripMenuItem("&Delete pages", null, (_, _) => DeletePages()) { ShortcutKeyDisplayString = "Del" });
         page.DropDownItems.Add(new ToolStripSeparator());
         page.DropDownItems.Add(Item("Move &up", Keys.Control | Keys.Up, () => MovePages(-1)));
         page.DropDownItems.Add(Item("Move do&wn", Keys.Control | Keys.Down, () => MovePages(+1)));
@@ -81,6 +83,7 @@ public sealed class MainForm : Form
         // ---- izquierda: las paginas
         pages.LargeImageList = thumbs;
         pages.SelectedIndexChanged += (_, _) => { if (pages.SelectedIndices.Count == 1) Select(pages.SelectedIndices[0]); };
+        pages.KeyDown += (_, e) => { if (e.KeyData == Keys.Delete) { e.Handled = true; DeletePages(); } };
         pages.ItemDrag += (_, e) => DoDragDrop(new DataObject("MI3DPages", pages.SelectedIndices.Cast<int>().ToArray()), DragDropEffects.Move);
         pages.DragOver += PagesDragOver;
         pages.DragLeave += (_, _) => pages.InsertionMark.Index = -1;
@@ -130,7 +133,13 @@ public sealed class MainForm : Form
         var split1 = new SplitContainer { Dock = DockStyle.Fill, FixedPanel = FixedPanel.Panel1 };
         split1.Panel1.Controls.Add(left); split1.Panel2.Controls.Add(split2);
         // los repartos, cuando la ventana ya tiene su tamano (antes, WinForms los recorta)
-        Load += (_, _) => { split1.SplitterDistance = 310; split2.SplitterDistance = Math.Max(300, split2.Width - 560); };
+        // y dentro de lo que cabe: en una ventana estrecha, un valor fijo es una excepcion (2026-12-29, ZD116)
+        static void Reparte(SplitContainer s, int d)
+        {
+            int min = s.Panel1MinSize, max = s.Width - s.Panel2MinSize - s.SplitterWidth;
+            if (max >= min) s.SplitterDistance = Math.Clamp(d, min, max);
+        }
+        Load += (_, _) => { Reparte(split1, 310); Reparte(split2, Math.Max(300, split2.Width - 560)); };
 
         var st = new StatusStrip(); st.Items.Add(status);
         Controls.Add(split1); Controls.Add(bar); Controls.Add(menu); Controls.Add(st);
@@ -273,7 +282,7 @@ public sealed class MainForm : Form
 
     bool AskSave()
     {
-        if (doc == null || !doc.Dirty) return true;
+        if (doc == null || (!doc.Dirty && !Pending())) return true;        // lo escrito y no aplicado tambien cuenta (ZD112)
         var r = MessageBox.Show(this, "Save the changes to " + doc.Title.TrimEnd(' ', '*') + "?", "MI3D Editor", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
         if (r == DialogResult.Cancel) return false;
         return r == DialogResult.No || Save(false);
@@ -281,7 +290,7 @@ public sealed class MainForm : Form
 
     bool Save(bool asNew)
     {
-        if (doc == null) return false;
+        if (doc == null || !Flush()) return false;                 // lo escrito y no aplicado se guarda tambien (ZD112)
         string? dst = doc.SavePath;
         if (asNew || dst == null)
         {
@@ -290,7 +299,15 @@ public sealed class MainForm : Form
             dst = d.FileName;
         }
         int at = Math.Max(0, pages.SelectedIndices.Count > 0 ? pages.SelectedIndices[0] : 0);
-        if (!Try(() => doc.Save(dst), "save")) return false;
+        // otro programa lo cambio desde que se abrio: se pregunta (2026-12-28, ZD114)
+        bool force = false;
+        if (doc.ChangedOnDisk(dst))
+        {
+            if (MessageBox.Show(this, dst + "\n\nwas changed by another program after it was opened here. Replace it, and lose those changes?\n(No: nothing is saved; use Save as… to keep both.)",
+                                "MI3D Editor: save", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return false;
+            force = true;
+        }
+        if (!Try(() => doc.Save(dst, force), "save")) return false;
         Refill(at);
         status.Text = "Saved " + dst;
         return true;
@@ -300,7 +317,7 @@ public sealed class MainForm : Form
     {
         if (doc?.SavePath == null) return;
         string p = doc.SavePath;
-        doc.Dirty = false;
+        doc.Dirty = false; cur = null;                             // y sin lo escrito y no aplicado
         OpenFiles([p]);
     }
 
@@ -318,6 +335,7 @@ public sealed class MainForm : Form
     void Refill(int select, bool sync = false)
     {
         if (doc == null) return;
+        cur = null;                                                // se vuelve a leer la pagina elegida
         pages.BeginUpdate();
         pages.Items.Clear(); thumbs.Images.Clear();
         for (int i = 0; i < doc.Pages.Count; i++)
@@ -391,9 +409,19 @@ public sealed class MainForm : Form
     void Select(int i)
     {
         if (doc == null || i < 0 || i >= doc.Pages.Count) return;
+        // lo escrito en la pagina que se deja, antes de cambiar (2026-12-28, ZD112: se perdia); si no
+        // vale, se avisa y se sigue en ella
+        int was = cur == null ? -1 : doc.Pages.IndexOf(cur);
+        if (was == i && Pending()) return;
+        if (was >= 0 && was != i && !Flush())
+        {
+            BeginInvoke(() => { if (doc != null && was < pages.Items.Count) { pages.SelectedIndices.Clear(); pages.SelectedIndices.Add(was); } });
+            return;
+        }
         cur = doc.Pages[i];
         tagBox.Text = cur.Tag;
         noteBox.Text = cur.Note.Replace("\n", Environment.NewLine);
+        tag0 = tagBox.Text; note0 = noteBox.Text;
         Try(() => cur.Stack.LoadData(), "read the page");
         kBar.Maximum = Math.Max(0, cur.Stack.NK - 1); kBar.Value = kBar.Maximum / 2;
         tBar.Maximum = Math.Max(0, (cur.Stack.FirstFrameOnly ? 1 : cur.Stack.NT) - 1); tBar.Value = 0;
@@ -401,6 +429,53 @@ public sealed class MainForm : Form
         ShowImage(true);
         FillGrid();
         status.Text = $"page {i + 1} of {doc.Pages.Count}:  {cur.Tag}   [{string.Join(" × ", cur.Stack.Shape)}]  {cur.Stack.DataType}" + (doc.Dirty ? "   ·  unsaved changes" : "");
+    }
+
+    // ---- lo ESCRITO en la etiqueta, la nota y los atributos y aun NO APLICADO (2026-12-28, ZD112:
+    // al guardar, cerrar o cambiar de pagina se perdia sin aviso). Guardar, cambiar de pagina y las
+    // operaciones con paginas lo aplican antes; cerrar pregunta. Si no vale, se avisa y no se sigue
+    string tag0 = "", note0 = "";                    // los de la pagina, como se mostraron
+    bool LabelPending() => tagBox.Text != tag0 || noteBox.Text != note0;
+    bool Pending() => doc != null && cur != null && (LabelPending() || Script(out _) is null or { Length: > 0 });
+
+    bool Flush() => Flush(out _);
+    bool Flush(out string done)
+    {
+        done = "";
+        if (doc == null || cur == null) return true;
+        int at = doc.Pages.IndexOf(cur);
+        if (at < 0) return true;
+        var d = doc;
+        // la copia de trabajo se ha releido: cur es la pagina nueva, con la imagen que ya estaba leida
+        void Renew()
+        {
+            var old = cur!.Stack;
+            cur = d.Pages[at];
+            cur.Stack.Data = old.Data; cur.Stack.FirstFrameOnly = old.FirstFrameOnly; cur.Stack.Window = old.Window;
+            for (int i = 0; i < d.Pages.Count && i < pages.Items.Count; i++) { pages.Items[i].Tag = d.Pages[i]; pages.Items[i].Text = Label(i, d.Pages[i]); }
+            nav.SetStacks(d.Pages.Select(p => p.Stack).ToList());
+            common.Text = string.Join(Environment.NewLine, d.Common.Select(e => e.Key[5..] + " = " + e.Value));
+            UpdateUi();
+        }
+        if (LabelPending())
+        {
+            string tag = tagBox.Text == tag0 ? cur.Tag : tagBox.Text.Trim(), note = noteBox.Text == note0 ? cur.Note : noteBox.Text.Replace("\r\n", "\n");
+            if (!Try(() => d.Relabel(cur, tag, note), $"tag and note of page {at + 1}")) return false;
+            Renew();
+            tag0 = tagBox.Text; note0 = noteBox.Text;
+            done = $"Tag and note of page {at + 1} applied";
+        }
+        var s = Script(out var err);
+        if (s == null) { MessageBox.Show(this, err, $"MI3D Editor: attributes of page {at + 1}", MessageBoxButtons.OK, MessageBoxIcon.Warning); return false; }
+        if (s.Length > 0)
+        {
+            I3DEditChange[] r = [];
+            if (!Try(() => r = d.Edit(cur, s), $"attributes of page {at + 1}")) return false;
+            Renew();
+            FillGrid();
+            done = $"{r.Length} attribute(s) changed on page {at + 1}: " + string.Join(", ", r.Select(c => c.Key));
+        }
+        return true;
     }
 
     void ShowImage(bool reset)
@@ -438,6 +513,7 @@ public sealed class MainForm : Form
             return;
         }
         int at = k < 0 ? doc.Pages.Count : k + (after ? 1 : 0);
+        if (!Flush()) return;
         if (e.Data?.GetData("MI3DPages") is int[] moved)
         {
             var list = doc.Pages.ToList();
@@ -462,12 +538,12 @@ public sealed class MainForm : Form
         using var d = new OpenFileDialog { Filter = "I3D files (*.i3d;*.mi3d)|*.i3d;*.mi3d", Multiselect = true, Title = "Pages to insert after the selected one" };
         if (d.ShowDialog(this) != DialogResult.OK) return;
         int at = pages.SelectedIndices.Count > 0 ? pages.SelectedIndices.Cast<int>().Max() + 1 : doc.Pages.Count;
-        if (Try(() => doc.Insert(d.FileNames, at), "insert")) Refill(at);
+        if (Flush() && Try(() => doc.Insert(d.FileNames, at), "insert")) Refill(at);
     }
 
     void ExtractDialog()
     {
-        if (doc == null || cur == null) return;
+        if (doc == null || cur == null || !Flush()) return;
         foreach (var p in Selected())
         {
             using var d = new SaveFileDialog { Filter = "I3D stack (*.i3d)|*.i3d", FileName = Safe(p.Tag) + ".i3d", Title = "Extract page: " + p.Tag };
@@ -479,17 +555,19 @@ public sealed class MainForm : Form
 
     void DeletePages()
     {
-        if (doc == null || grid.IsCurrentCellInEditMode || ActiveControl is TextBox) return;
+        if (doc == null) return;
         var sel = Selected();
         if (sel.Count == 0) return;
         if (MessageBox.Show(this, $"Delete {sel.Count} page(s)? (the original file is untouched until Save)", "MI3D Editor", MessageBoxButtons.OKCancel) != DialogResult.OK) return;
         int at = pages.SelectedIndices.Cast<int>().Min();
+        // lo escrito y no aplicado: en una pagina que se borra, se va con ella; si no, se aplica
+        if (cur != null && !sel.Contains(cur)) { if (!Flush()) return; sel = Selected(); }
         if (Try(() => doc.Delete(sel), "delete")) Refill(at);
     }
 
     void MovePages(int d)
     {
-        if (doc == null || pages.SelectedIndices.Count == 0) return;
+        if (doc == null || pages.SelectedIndices.Count == 0 || !Flush()) return;
         var list = doc.Pages.ToList();
         var idx = pages.SelectedIndices.Cast<int>().OrderBy(i => i).ToList();
         var m = idx.Select(i => list[i]).ToList();
@@ -503,9 +581,18 @@ public sealed class MainForm : Form
     void ApplyLabel()
     {
         if (doc == null || cur == null) return;
-        int at = doc.Pages.IndexOf(cur);
-        string note = noteBox.Text.Replace("\r\n", "\n");
-        if (Try(() => doc.Relabel(cur, tagBox.Text.Trim(), note), "tag and note")) Refill(at);
+        ApplyPending();
+    }
+
+    // los dos botones Apply aplican TODO lo escrito en la pagina (la etiqueta, la nota y los
+    // atributos): Refill vuelve a leerla, y lo del otro se perdia (ZD112)
+    void ApplyPending()
+    {
+        int at = doc!.Pages.IndexOf(cur!);
+        if (!Flush(out var done)) return;
+        if (done.Length == 0) { status.Text = "No edits"; return; }
+        Refill(at);
+        status.Text = done;
     }
 
     // ---------------------------------------------------------------- los atributos
@@ -595,7 +682,8 @@ public sealed class MainForm : Form
                             case "inf": case "+inf": x = double.PositiveInfinity; break;
                             case "-inf": x = double.NegativeInfinity; break;
                             default:
-                                if (!double.TryParse(t, NumberStyles.Float, CultureInfo.InvariantCulture, out x)) return null;
+                                // 1e999 daba Infinity y se escribia inf (2026-12-28, ZD107)
+                                if (!double.TryParse(t, NumberStyles.Float, CultureInfo.InvariantCulture, out x) || (double.IsInfinity(x) && t.Any(char.IsAsciiDigit))) return null;
                                 break;
                         }
                         o.Add(MI3DEdit.Num(x));
@@ -646,25 +734,15 @@ public sealed class MainForm : Form
     void ApplyAttributes(bool preview)
     {
         if (doc == null || cur == null) return;
+        if (!preview) { ApplyPending(); return; }
         var s = Script(out var err);
         if (s == null) { MessageBox.Show(this, err, "MI3D Editor: attributes", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
         if (s.Length == 0) { status.Text = "No edits"; return; }
-        if (preview)
+        Try(() =>
         {
-            Try(() =>
-            {
-                var ch = MI3DEdit.PreviewMember(doc.Work, cur.N, s);
-                MessageBox.Show(this, "The edit script:\n\n" + s + "\nWhat it changes:\n\n" + string.Join("\n", ch.Select(Describe)), "MI3D Editor: preview");
-            }, "preview");
-            return;
-        }
-        int at = doc.Pages.IndexOf(cur);
-        I3DEditChange[] r = [];
-        if (Try(() => r = doc.Edit(cur, s), "attributes"))
-        {
-            Refill(at);
-            status.Text = $"{r.Length} attribute(s) changed on page {at + 1}: " + string.Join(", ", r.Select(c => c.Key));
-        }
+            var ch = MI3DEdit.PreviewMember(doc.Work, cur.N, s);
+            MessageBox.Show(this, "The edit script:\n\n" + s + "\nWhat it changes:\n\n" + string.Join("\n", ch.Select(Describe)), "MI3D Editor: preview");
+        }, "preview");
     }
     static string Describe(I3DEditChange c) => $"{c.Key}: " + (c.From == "new" ? "added, " + c.To : c.To == "removed" ? "removed" : (c.Value ? "new value" : "") + (c.From != c.To ? (c.Value ? ", " : "") + c.From + " → " + c.To : ""));
 
@@ -687,7 +765,7 @@ public sealed class MainForm : Form
         if (d.ShowDialog(this) != DialogResult.OK) return;
         string rep = "";
         int at = Math.Max(0, pages.SelectedIndices.Count > 0 ? pages.SelectedIndices[0] : 0);
-        if (Try(() => rep = doc.Anonymize(File.ReadAllText(d.FileName)), "anonymize"))
+        if (Flush() && Try(() => rep = doc.Anonymize(File.ReadAllText(d.FileName)), "anonymize"))
         {
             Refill(at);
             int n = rep.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length;

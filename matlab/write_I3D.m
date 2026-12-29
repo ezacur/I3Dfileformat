@@ -78,6 +78,11 @@ function [ R0 , lost , omitted ] = write_I3D( S , fname )
 % Un plano SIN valor en una lista NUMERICA por plano (series.SeriesNumber, planes.TriggerTime,
 % planes.RescaleSlope / RescaleIntercept) se escribe 'nan' y vuelve NaN (2026-12-02, ronda 5 de
 % DF120; antes la lista pasaba a texto con "" en el hueco); las listas de texto siguen con "".
+%   LOS DEMAS CAMPOS de R.INFO.series y R.INFO.planes (2026-12-28, la auditoria ZD102: solo se
+% escribian los nueve conocidos y el resto se perdia sin aviso): una lista de un valor por plano,
+% en filas como las conocidas; un texto, una fila de numeros o cualquier otra cosa de menos de
+% 10 kB, como un info.* (JSON con su clase y su forma); lo que no se puede escribir, a LOST.
+% series o planes que no son un struct de 1x1, a LOST enteros.
 %
 % EL CORREGISTRO (2026-12-01, la auditoria DF104; SPEC 3.3): si R trae R.registration, con
 % .target (un texto: a que se corregistra) y/o .transformation (4x4 que lleva esta imagen hacia
@@ -294,6 +299,13 @@ ATTS_VISIBLES = {...
   catch E, lost = warn_( lost , 'write_I3D:Filename' , 'info.planes.Filename: %s' , E.message );
   end; end
 
+  for g = { 'series' , 'planes' }                          % no es un struct de 1x1: no hay campos que escribir (ZD102)
+    if isfield( R.INFO , g{1} ) && ~( isstruct( R.INFO.( g{1} ) ) && isscalar( R.INFO.( g{1} ) ) )
+      if ~isempty( R.INFO.( g{1} ) ), lost = warn_( lost , [ 'write_I3D:' g{1} ] , 'info.%s: a %s of %s, not a 1x1 struct, is not written' , g{1} , class( R.INFO.( g{1} ) ) , mat2str( size( R.INFO.( g{1} ) ) ) ); end
+      R.INFO = rmfields( R.INFO , g{1} );
+    end
+  end
+
   if isfield( R.INFO ,'series' )
     Q = R.INFO.series;
     calli3d( 'add_comment' , ' Series (planes: k fastest, then t)' );
@@ -303,6 +315,7 @@ ATTS_VISIBLES = {...
       end;                                                                                  catch E, lost = warn_( lost , 'write_I3D:series' , 'info.series.SeriesNumber: %s'      , E.message ); end; end
     if isfield( Q ,'SeriesDescription' ), try, calli3d( 'add_info_rows_text' ,    'series.SeriesDescription' , numel( Q.SeriesDescription ) , clean( Q.SeriesDescription ) , planeIdx_( Q , numel( Q.SeriesDescription ) ) , 1 ); catch E, lost = warn_( lost , 'write_I3D:series' , 'info.series.SeriesDescription: %s' , E.message ); end; end
     if isfield( Q ,'SeriesInstanceUID' ), try, calli3d( 'add_info_rows_text' ,    'series.SeriesInstanceUID' , numel( Q.SeriesInstanceUID ) , clean( Q.SeriesInstanceUID ) , planeIdx_( Q , numel( Q.SeriesInstanceUID ) ) , 1 ); catch E, lost = warn_( lost , 'write_I3D:series' , 'info.series.SeriesInstanceUID: %s' , E.message ); end; end
+    lost = others_( lost , Q , 'series' , { 'SeriesNumber' , 'SeriesDescription' , 'SeriesInstanceUID' } , szData(3:4) , DICT , calli3d );
     R.INFO = rmfields( R.INFO , 'series' );
   end
   if isfield( R.INFO ,'planes' )
@@ -321,12 +334,37 @@ ATTS_VISIBLES = {...
       if isnumeric( Q.TriggerTime ),               calli3d( numfun_( DICT , 'TriggerTime' , true ) , 'planes.TriggerTime' , numel( Q.TriggerTime ) , double( Q.TriggerTime ) , planeIdx_( Q , numel( Q.TriggerTime ) ) , 1 );   % DS: reales (MI122)
       elseif ~isempty( Q.TriggerTime ),            calli3d( 'add_info_rows_text' ,    'planes.TriggerTime' , numel( Q.TriggerTime ) , clean( Q.TriggerTime ) , planeIdx_( Q , numel( Q.TriggerTime ) ) , 1 );
       end;                                         catch E, lost = warn_( lost , 'write_I3D:planes' , 'info.planes.TriggerTime: %s' , E.message ); end; end
+    lost = others_( lost , Q , 'planes' , { 'Filename' , 'MediaStorageSOPInstanceUID' , 'RescaleSlope' , 'RescaleIntercept' , 'RescaleType' , 'TriggerTime' } , szData(3:4) , DICT , calli3d );
     R.INFO = rmfields( R.INFO , 'planes' );
   end
 
   if ~isa( fname , 'function_handle' ), calli3d( 'write' , fname ); end   % un miembro: lo escribe write_MI3D, con los demas
   lost = [ lost , LOG.values ];                           % los add_* que la DLL rechazo (chk_)
   clearvars('CLEAN');
+end
+
+
+function lost = others_( lost , Q , grp , known , szKT , DICT , calli3d )
+%OTHERS_  los campos de Q (R.INFO.series o R.INFO.planes) que no son los conocidos (2026-12-28, ZD102).
+% planeIdx no es un dato: lo pone read_I3D, y va en los comentarios de las filas. szKT: [nK nT]
+  nP = prod( szKT );                                       % planos: un valor de cada en una lista
+  for fld = setdiff( fieldnames( Q ).' , [ known , { 'planeIdx' } ] , 'stable' )
+    try
+      v = Q.( fld{1} );  k = [ grp '.' fld{1} ];
+      if isstring( v ) && numel( v ) == nP && ~any( ismissing( v(:) ) ), v = cellstr( v ); end
+      perPlane = numel( v ) == nP && ( isvector( v ) || isequal( size( v ) , szKT ) );
+      if perPlane && iscellstr( v ) && all( cellfun( 'isempty' , regexp( v(:) , '[\x00-\x1F\x7F]' , 'once' ) ) )
+        calli3d( 'add_info_rows_text' , k , nP , v(:) , planeIdx_( Q , nP ) , 1 );
+      elseif perPlane && isa( v , 'double' ) && isreal( v )
+        calli3d( numfun_( DICT , fld{1} , true ) , k , nP , full( v(:) ) , planeIdx_( Q , nP ) , 1 );
+      elseif numel( v ) < 1e4 && ( ~( isstruct( v ) || iscell( v ) ) || bytes_( v ) < 1e4 )
+        calli3d( 'add_info_json' , k , menc_( v ) , 1 , '' );
+      else
+        lost = warn_( lost , [ 'write_I3D:' grp ] , 'info.%s: a %s of %s (%d bytes) is not written' , k , class( v ) , mat2str( size( v ) ) , bytes_( v ) );
+      end
+    catch E, lost = warn_( lost , [ 'write_I3D:' grp ] , 'info.%s.%s: %s' , grp , fld{1} , E.message );
+    end
+  end
 end
 
 
@@ -409,7 +447,7 @@ function [ R , lost ] = toR_( S )
   w = fun( '^PlaneName'             , f ); f = [ f( w) ; f(~w) ];
   w = fun( '^Modality'              , f ); f = [ f( w) ; f(~w) ];
   w = fun( '^Private_'              , f ); f = [ f(~w) ; f( w) ];
-  R.INFO = reorderstructure( R.INFO , f{:} );
+  R.INFO = orderfields( R.INFO , f );                % f tiene todos los campos (2026-12-28, ZD109: reorderstructure era de mTools)
 
   % las series involucradas
   [~,R.INFO.involvedSeries] = S.allInvolvedSeries;
